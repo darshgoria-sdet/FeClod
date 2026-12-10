@@ -457,3 +457,178 @@ kbd {
 .step-grip:active { cursor: grabbing; }
 .step-item.step-backup .step-text::before { content: "catch · "; color: #d9c27e; }
 #tryCatchFrom, #tryCatchTo { width: 64px; }
+
+/* ---------------------------------------------------------------------------
+   The step list, as a tree
+
+   The structure of a flow is real — which method a step belongs to, which
+   try/catch, which screen — and a flat list made the reader rebuild it from
+   badges. Indentation and a left rule do that work instead.
+   --------------------------------------------------------------------------- */
+
+.steps-toolbar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding-bottom: 8px; border-bottom: 1px solid #222631;
+}
+.steps-toolbar button { padding: 4px 9px; font-size: 12px; }
+.toolbar-spacer { flex: 1; }
+.sel-count { font-size: 12px; color: #8fb0d9; white-space: nowrap; }
+.steps-hint { font-size: 11.5px; color: #767c88; margin: 0; line-height: 1.7; }
+.steps-hint kbd {
+    background: #1b1f28; border: 1px solid #333a47; border-radius: 4px;
+    padding: 0 4px; font-size: 10.5px; font-family: inherit;
+}
+.grip-sample, .plus-sample { color: #8fb0d9; }
+
+/* Where the next recorded action will land. Stated as a line of its own because the
+   alternative is recording three steps into the wrong place before noticing. */
+.insert-cursor-note {
+    margin: 0; padding: 6px 9px; font-size: 12px;
+    background: #1d2a1f; border: 1px solid #3d5c42; border-radius: 6px; color: #b9e0bf;
+}
+
+.steps-tree { display: flex; flex-direction: column; }
+
+.tree-method, .tree-try { margin: 2px 0; }
+.tree-head {
+    display: flex; align-items: center; gap: 7px;
+    padding: 4px 2px; font-size: 12px; color: #9aa0ab;
+}
+.tree-twist {
+    background: none; border: none; padding: 0 2px; color: #8fb0d9;
+    font-size: 11px; line-height: 1;
+}
+.tree-twist:hover { background: none; color: #bcd6f2; }
+.tree-method-name {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; color: #c9b6f0; font-weight: 600;
+}
+.tree-count {
+    font-size: 10.5px; color: #767c88; background: #1b1f28;
+    border-radius: 9px; padding: 0 6px;
+}
+.tree-act { font-size: 11px; }
+.tree-try-label {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #8fb0d9; font-weight: 600;
+}
+.tree-try-note { color: #9aa0ab; font-size: 11.5px; }
+.tree-badge {
+    font-size: 10.5px; color: #9aa0ab; border: 1px solid #333a47;
+    border-radius: 9px; padding: 0 6px;
+}
+.tree-badge.badge-risk { color: #e0c27e; border-color: #6d5a2a; }
+.tree-catch-head {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #d9c27e; font-weight: 600; padding-left: 2px;
+}
+
+/* The left rule is what makes nesting readable at a glance without deep indents —
+   the side pane is not wide, so every level has to be cheap. */
+.tree-body {
+    margin-left: 9px; padding-left: 9px; border-left: 1px solid #2a3140;
+    display: flex; flex-direction: column;
+}
+.tree-catch-body { border-left-color: #5c4a2a; }
+
+.tree-screen {
+    display: flex; align-items: center; gap: 8px;
+    margin: 6px 0 2px; padding: 3px 0;
+    border-bottom: 1px solid #262a35; position: relative;
+}
+.tree-screen-name {
+    font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #8d9fb5;
+}
+
+/* ---- Selection ---- */
+.step-item { cursor: default; }
+.step-item.step-selected {
+    background: #1e2a3a; border-radius: 5px;
+    box-shadow: inset 0 0 0 1px #4a6d94;
+}
+.step-item.step-muted { opacity: 0.45; }
+.step-item.step-muted .step-text { text-decoration: line-through; }
+
+.step-tools { display: flex; gap: 3px; opacity: 0; transition: opacity 0.12s ease; }
+.step-item:hover .step-tools, .step-item.step-selected .step-tools { opacity: 1; }
+.step-tool {
+    background: none; border: 1px solid #333a47; color: #9aa0ab;
+    border-radius: 5px; padding: 1px 6px; font-size: 10.5px;
+}
+.step-tool:hover:not(:disabled) { background: #262c38; color: #e6e6e6; }
+.step-note {
+    font-size: 10.5px; color: #9fe3ab; background: #1a2a1d;
+    border-radius: 4px; padding: 0 5px; max-width: 160px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ---- The insertion bar: both the drop target and the "record here" control ---- */
+.insert-bar {
+    height: 8px; position: relative; display: flex; align-items: center;
+    opacity: 0; transition: opacity 0.1s ease;
+}
+.steps-tree:hover .insert-bar, .insert-bar.insert-bar-active, .insert-bar.drop-here { opacity: 1; }
+.insert-bar::before {
+    content: ""; position: absolute; left: 0; right: 0; height: 1px; background: #2a3140;
+}
+.insert-bar.drop-here::before { background: #6fb3ff; height: 2px; }
+.insert-bar.insert-bar-active::before { background: #4e8a58; height: 2px; }
+.insert-bar-hit {
+    position: relative; z-index: 1; background: #1b1f28; border: 1px solid #333a47;
+    color: #8fb0d9; border-radius: 9px; padding: 0 6px; font-size: 11px; line-height: 1.4;
+    margin-left: 4px;
+}
+.insert-bar-hit:hover { background: #2a3140; }
+.insert-bar.insert-bar-inline { position: absolute; left: 0; right: 0; bottom: -8px; }
+
+/* A ghost that follows the pointer, because a drag with no feedback is a guess. */
+.drag-ghost {
+    position: fixed; z-index: 100; pointer-events: none;
+    background: #2f4a68; border: 1px solid #4a6d94; border-radius: 5px;
+    padding: 3px 8px; font-size: 12px; max-width: 280px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+body.dragging-steps { cursor: grabbing; user-select: none; }
+
+/* ---- The flow's locators, in one place ---- */
+.locator-list { display: flex; flex-direction: column; gap: 6px; }
+.locator-row {
+    border: 1px solid #262a35; border-radius: 6px; padding: 7px 9px;
+    display: flex; flex-direction: column; gap: 5px;
+}
+.locator-row.locator-reused { border-left: 2px solid #3f5a7a; }
+.locator-head { display: flex; align-items: center; gap: 8px; }
+.locator-name {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; color: #e6e6e6;
+}
+.locator-uses { font-size: 11px; color: #767c88; }
+.locator-value {
+    font-size: 11px; color: #9aa0ab; word-break: break-all;
+    background: #171a22; border-radius: 4px; padding: 3px 6px;
+}
+.locator-tools { display: flex; align-items: center; gap: 6px; }
+.locator-check { font-size: 11px; color: #767c88; }
+.locator-check.check-ok { color: #9fe3ab; }
+.locator-check.check-bad { color: #ef9a9a; }
+
+/* ---- Output folder ---- */
+.output-pick-row { display: flex; gap: 6px; align-items: center; }
+.output-pick-row input { flex: 1; }
+.output-pick-row button { white-space: nowrap; }
+.output-recent { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.output-recent-label { font-size: 11px; color: #767c88; }
+
+/* The edited-file notice. Loud on purpose: the failure it replaces was silent. */
+.preview-stale {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; font-size: 11.5px;
+    background: #2a2419; border-bottom: 1px solid #6d5a2a; color: #e0c27e;
+}
+
+/* Opened from inside the finish dialog, so it has to sit above it — otherwise the thing
+   somebody asked to look at is the thing they cannot see. */
+#diffModal { z-index: 60; }
+/* Wider than the other dialogs because a line of generated Java is wider than a sentence:
+   at 440px every line would be read through a horizontal scrollbar. */
+#diffModal .modal-content { width: min(1040px, 92vw); max-height: 88vh; }

@@ -1,8 +1,11 @@
 package com.jar.flowcapture.codegen;
 
 import com.jar.flowcapture.capture.ExistingLocatorRef;
+import com.jar.flowcapture.capture.LoopBlock;
+import com.jar.flowcapture.capture.MethodGroup;
 import com.jar.flowcapture.capture.RecordedFlow;
 import com.jar.flowcapture.capture.RecordedStep;
+import com.jar.flowcapture.capture.StepAssertion;
 import com.jar.flowcapture.capture.TryBlock;
 import com.jar.flowcapture.capture.UtilityArgs;
 import com.jar.flowcapture.catalog.MethodCatalogService;
@@ -43,7 +46,26 @@ public class PageClassGenerator {
         this.methodCatalog = methodCatalog;
     }
 
-    public record Result(String className, String fileContent) {}
+    /**
+     * @param namedMethods   the generated named methods, in the order the flow runs them
+     * @param fullyGrouped   true when every step belongs to a named method, so a caller can
+     *                       invoke them one by one instead of the single entry point. False
+     *                       when some steps sit outside every group: those have no name to
+     *                       call, so only the entry point runs the whole flow.
+     */
+    public record Result(String className, String fileContent,
+                         List<String> namedMethods, boolean fullyGrouped,
+                         List<String> parameters, Map<String, List<String>> methodParameters) {
+
+        /** Kept so existing callers and tests that only want the file do not have to change. */
+        public Result(String className, String fileContent) {
+            this(className, fileContent, List.of(), false, List.of(), Map.of());
+        }
+
+        public Result(String className, String fileContent, List<String> namedMethods, boolean fullyGrouped) {
+            this(className, fileContent, namedMethods, fullyGrouped, List.of(), Map.of());
+        }
+    }
 
     public Result generate(RecordedFlow flow, String locatorsClassName, String locatorsPackage, String pagePackage) {
         String pageClassName = NameUtils.toClassName(flow.getFlowName()) + "Page";
@@ -57,34 +79,55 @@ public class PageClassGenerator {
         Set<String> extraImports = new LinkedHashSet<>();
         Map<String, String> instanceFields = new LinkedHashMap<>();   // fieldName -> className
         Map<String, ExistingLocatorRef> reusedLocatorClasses = new LinkedHashMap<>();
+        // Muted steps are still in the flow and still in front of QA in the step list, but they
+        // are not part of the program — so they are filtered out here, once, before anything
+        // reads a neighbour. Filtering later would leave the scroll-target look-ahead reading
+        // a tap that the generated code never performs.
+        List<RecordedStep> steps = flow.getSteps().stream()
+                .filter(step -> !step.isDisabled())
+                .toList();
+
+        // A flow is cut into segments: consecutive runs of steps belonging to the same named
+        // method. Runs rather than ranges, because a step inserted into the middle of a group
+        // splits it, and two runs of one group still generate one method — the alternative,
+        // two methods with the same name, does not compile.
+        List<Segment> segments = segmentsOf(steps);
+        Map<String, String> methodNames = methodNames(flow, segments, methodName);
+
+        StringBuilder methods = new StringBuilder();
         StringBuilder body = new StringBuilder();
-        List<RecordedStep> steps = flow.getSteps();
+        Set<String> emitted = new LinkedHashSet<>();
 
-        // Try/catch is emitted by watching the step list for a change of block, rather than
-        // from a pair of indexes on the block: steps move, and a try that slid onto the wrong
-        // ones would be a silent change of meaning. A block split by a later insertion simply
-        // renders as two try/catch blocks with the same handling, which is still correct.
-        String openGroup = null;
-        for (int i = 0; i < steps.size(); i++) {
-            RecordedStep step = steps.get(i);
-            // A catch step is not part of the main sequence; it is emitted inside the catch of
-            // the block it belongs to, wherever that block's try sits.
-            if (step.getCatchGroup() != null) continue;
-            StringBuilder stepOut = new StringBuilder();
-            renderStep(step, steps, i, stepOut, locatorFieldName, extraImports,
-                    reusedLocatorClasses, instanceFields);
-
-            String group = step.getTryGroup();
-            if (!java.util.Objects.equals(group, openGroup)) {
-                if (openGroup != null) body.append(renderCatch(flow, openGroup, locatorFieldName,
-                extraImports, reusedLocatorClasses, instanceFields));
-                if (group != null) body.append("        try {\n");
-                openGroup = group;
+        for (Segment segment : segments) {
+            if (segment.groupId() == null) {
+                body.append(renderSequence(flow, steps, segment.indexes(), locatorFieldName,
+                        extraImports, reusedLocatorClasses, instanceFields));
+                continue;
             }
-            body.append(openGroup == null ? stepOut : indentOneLevel(stepOut));
+            // The call goes where the group first appears; the method itself collects every run
+            // of that group, so a group whose steps got split still reads as one unit.
+            if (emitted.add(segment.groupId())) {
+                body.append("        ").append(methodNames.get(segment.groupId())).append("(")
+                        .append(String.join(", ", parametersOf(steps, segment.groupId()))).append(");\n");
+            }
         }
-        if (openGroup != null) body.append(renderCatch(flow, openGroup, locatorFieldName,
-                extraImports, reusedLocatorClasses, instanceFields));
+
+        for (String groupId : emitted) {
+            List<Integer> all = segments.stream()
+                    .filter(seg -> groupId.equals(seg.groupId()))
+                    .flatMap(seg -> seg.indexes().stream())
+                    .toList();
+            MethodGroup group = flow.methodGroup(groupId).orElse(null);
+            methods.append("\n");
+            if (group != null && group.getNote() != null && !group.getNote().isBlank()) {
+                methods.append("    /** ").append(commentSafe(group.getNote())).append(" */\n");
+            }
+            methods.append("    public void ").append(methodNames.get(groupId)).append("(")
+                    .append(signature(parametersOf(steps, groupId))).append(") {\n");
+            methods.append(renderSequence(flow, steps, all, locatorFieldName,
+                    extraImports, reusedLocatorClasses, instanceFields));
+            methods.append("    }\n");
+        }
 
         StringBuilder sb = new StringBuilder();
         sb.append("package ").append(pagePackage).append(";\n\n");
@@ -112,14 +155,184 @@ public class PageClassGenerator {
             sb.append("    ").append(field.getValue()).append(" ").append(field.getKey())
                     .append(" = new ").append(field.getValue()).append("();\n");
         }
-        sb.append("\n    public void ").append(methodName).append("() {\n");
+        // The top-level method still exists and still runs the whole flow in order — the test
+        // calls it and nothing about the entry point changes. The named methods are additions:
+        // the point of them is that another test can call one third of this recording without
+        // re-recording it.
+        sb.append("\n    public void ").append(methodName).append("(")
+                .append(signature(parametersOf(steps, ANY_GROUP))).append(") {\n");
         sb.append(body);
         sb.append("    }\n");
+        sb.append(methods);
         sb.append("}\n");
 
-        return new Result(pageClassName, sb.toString());
+        List<String> orderedNames = emitted.stream().map(methodNames::get).toList();
+        boolean fullyGrouped = !orderedNames.isEmpty()
+                && segments.stream().noneMatch(seg -> seg.groupId() == null);
+        Map<String, List<String>> perMethod = new LinkedHashMap<>();
+        emitted.forEach(groupId -> perMethod.put(methodNames.get(groupId), parametersOf(steps, groupId)));
+        return new Result(pageClassName, sb.toString(), orderedNames, fullyGrouped,
+                parametersOf(steps, ANY_GROUP), perMethod);
     }
 
+
+    /** A run of consecutive steps belonging to the same named method (or to none). */
+    private record Segment(String groupId, List<Integer> indexes) {}
+
+    /** Sentinel for "every step, whichever method it is in" when collecting parameters. */
+    private static final String ANY_GROUP = "\u0000every-group";
+
+    /**
+     * The parameters a method takes, in the order its steps first need them.
+     *
+     * Per method rather than one list for the whole class: a method that does not type
+     * anything should not take an amount it never uses, or nobody can call it without
+     * inventing a value.
+     */
+    private List<String> parametersOf(List<RecordedStep> steps, String groupId) {
+        return steps.stream()
+                .filter(step -> ANY_GROUP.equals(groupId) || java.util.Objects.equals(groupId, step.getMethodGroup()))
+                .map(RecordedStep::getParameterName)
+                .filter(name -> name != null && !name.isBlank())
+                .map(NameUtils::toFieldName)
+                .distinct()
+                .toList();
+    }
+
+    private String signature(List<String> parameters) {
+        return parameters.stream().map(name -> "String " + name).collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    /**
+     * Cuts the step list into runs by named method.
+     *
+     * Catch steps are left out: they are not part of the main sequence, they are emitted inside
+     * the catch of whichever block owns them, and putting them in a segment would run them
+     * twice.
+     */
+    private List<Segment> segmentsOf(List<RecordedStep> steps) {
+        List<Segment> segments = new ArrayList<>();
+        List<Integer> current = new ArrayList<>();
+        String currentGroup = null;
+        boolean started = false;
+        for (int i = 0; i < steps.size(); i++) {
+            if (steps.get(i).getCatchGroup() != null) continue;
+            String group = steps.get(i).getMethodGroup();
+            if (!started || !java.util.Objects.equals(group, currentGroup)) {
+                if (started && !current.isEmpty()) segments.add(new Segment(currentGroup, List.copyOf(current)));
+                current.clear();
+                currentGroup = group;
+                started = true;
+            }
+            current.add(i);
+        }
+        if (started && !current.isEmpty()) segments.add(new Segment(currentGroup, List.copyOf(current)));
+        return segments;
+    }
+
+    /**
+     * A legal, unique Java method name per group.
+     *
+     * QA names groups in their own words, and two of them can reduce to the same identifier
+     * ("refer and earn" / "Refer & Earn"), as can a group named after the flow itself. A
+     * numeric suffix is ugly; a file that does not compile is worse, and the duplicate is
+     * visible in the preview before anything is written.
+     */
+    private Map<String, String> methodNames(RecordedFlow flow, List<Segment> segments, String flowMethodName) {
+        Map<String, String> names = new LinkedHashMap<>();
+        Set<String> taken = new LinkedHashSet<>();
+        taken.add(flowMethodName);
+        for (Segment segment : segments) {
+            String groupId = segment.groupId();
+            if (groupId == null || names.containsKey(groupId)) continue;
+            String raw = flow.methodGroup(groupId).map(MethodGroup::getName).orElse(null);
+            String base = raw == null || raw.isBlank() ? "step" : NameUtils.toMethodName(raw);
+            if (base.isBlank()) base = "step";
+            String candidate = base;
+            int suffix = 2;
+            while (!taken.add(candidate)) {
+                candidate = base + suffix++;
+            }
+            names.put(groupId, candidate);
+        }
+        return names;
+    }
+
+    /**
+     * One run of steps as a method body, try/catch and all.
+     *
+     * Extracted from generate() so a named method, the flow's own method and a recovery route
+     * are all rendered by the same code. Three rendering paths for the same thing would drift,
+     * and the drift would show up as generated Java that compiles in one place and not another.
+     */
+    private String renderSequence(RecordedFlow flow, List<RecordedStep> steps, List<Integer> indexes,
+                                  String locatorFieldName, Set<String> extraImports,
+                                  Map<String, ExistingLocatorRef> reusedLocatorClasses,
+                                  Map<String, String> instanceFields) {
+        StringBuilder out = new StringBuilder();
+        // Loops and try/catch are both emitted by watching the run for a change of block rather
+        // than from a pair of indexes on the block: steps move, and a block that slid onto the
+        // wrong ones would be a silent change of meaning. A loop always wraps a try rather than
+        // the other way round — the model refuses a selection that would cut either in half, so
+        // the two can never genuinely interleave.
+        String openLoop = null;
+        String openTry = null;
+        for (int i : indexes) {
+            RecordedStep step = steps.get(i);
+
+            String loopId = step.getLoopGroup();
+            if (!java.util.Objects.equals(loopId, openLoop)) {
+                if (openTry != null) {
+                    out.append(indentBy(renderCatch(flow, openTry, locatorFieldName,
+                            extraImports, reusedLocatorClasses, instanceFields), 1));
+                    openTry = null;
+                }
+                if (openLoop != null) out.append("        }\n");
+                if (loopId != null) {
+                    LoopBlock loop = flow.loop(loopId).orElse(null);
+                    if (loop != null && loop.getNote() != null && !loop.getNote().isBlank()) {
+                        out.append("        // ").append(commentSafe(loop.getNote())).append("\n");
+                    }
+                    int times = loop == null ? 2 : loop.getTimes();
+                    out.append("        for (int i = 1; i <= ").append(times).append("; i++) {\n");
+                }
+                openLoop = loopId;
+            }
+            int depth = openLoop == null ? 0 : 1;
+
+            String tryId = step.getTryGroup();
+            if (!java.util.Objects.equals(tryId, openTry)) {
+                if (openTry != null) {
+                    out.append(indentBy(renderCatch(flow, openTry, locatorFieldName,
+                            extraImports, reusedLocatorClasses, instanceFields), depth));
+                }
+                if (tryId != null) out.append(indentBy("        try {\n", depth));
+                openTry = tryId;
+            }
+
+            StringBuilder stepOut = new StringBuilder();
+            renderStep(step, steps, i, stepOut, locatorFieldName, extraImports,
+                    reusedLocatorClasses, instanceFields);
+            out.append(indentBy(stepOut, depth + (openTry == null ? 0 : 1)));
+        }
+        if (openTry != null) {
+            out.append(indentBy(renderCatch(flow, openTry, locatorFieldName,
+                    extraImports, reusedLocatorClasses, instanceFields), openLoop == null ? 0 : 1));
+        }
+        if (openLoop != null) out.append("        }\n");
+        return out.toString();
+    }
+
+    /** Pushes generated lines in by whole levels, so a block reads as a block. */
+    private String indentBy(CharSequence lines, int levels) {
+        if (levels <= 0) return lines.toString();
+        StringBuilder out = new StringBuilder();
+        for (String line : lines.toString().split("\n", -1)) {
+            if (line.isEmpty()) continue;
+            out.append("    ".repeat(levels)).append(line).append("\n");
+        }
+        return out.toString();
+    }
 
     /**
      * One step's generated lines, at the method's own indent.
@@ -135,6 +348,9 @@ public class PageClassGenerator {
                             String locatorFieldName, Set<String> extraImports,
                             Map<String, ExistingLocatorRef> reusedLocatorClasses,
                             Map<String, String> instanceFields) {
+            if (step.getNote() != null && !step.getNote().isBlank()) {
+                stepOut.append("        // ").append(commentSafe(step.getNote())).append("\n");
+            }
             switch (step.getActionType()) {
                 case SCREEN_BOUNDARY -> stepOut.append("        // --- screen: ")
                         .append(commentSafe(step.getScreenName() == null ? "(unnamed)" : step.getScreenName()))
@@ -144,10 +360,17 @@ public class PageClassGenerator {
                         .append(elementRef(step, locatorFieldName, extraImports, reusedLocatorClasses))
                         .append(").click();\n");
 
+                // A parameterised input takes its value from the method's argument instead of
+                // the literal that happened to be typed while recording — the difference
+                // between one flow covering three amounts and three flows differing by one
+                // character.
                 case INPUT -> stepOut.append("        waitForClick(")
                         .append(elementRef(step, locatorFieldName, extraImports, reusedLocatorClasses))
-                        .append(").sendKeys(\"")
-                        .append(JavaLiteralEscaper.escape(step.getInputValue())).append("\");\n");
+                        .append(").sendKeys(")
+                        .append(step.getParameterName() == null || step.getParameterName().isBlank()
+                                ? "\"" + JavaLiteralEscaper.escape(step.getInputValue()) + "\""
+                                : NameUtils.toFieldName(step.getParameterName()))
+                        .append(");\n");
 
                 case SCROLL_DOWN, SCROLL_UP -> {
                     ReusableMethod reused = matchedMethod(step);
@@ -195,6 +418,61 @@ public class PageClassGenerator {
                             .append(");\n");
                 }
             }
+            renderAssertion(step, stepOut, locatorFieldName, extraImports, reusedLocatorClasses);
+    }
+
+    /**
+     * The check made right after a step, if the author asked for one.
+     *
+     * Written in the shape the repo already uses by hand — CommonAssertionPage asserts inside
+     * the page object with TestNG's Assert, and WaitUtils.isVisible is how everything else in
+     * the repo waits for an element to appear. A generated assertion in a different style
+     * would be the first thing a reviewer argued with instead of reading.
+     */
+    private void renderAssertion(RecordedStep step, StringBuilder stepOut, String locatorFieldName,
+                                 Set<String> extraImports, Map<String, ExistingLocatorRef> reusedClasses) {
+        StepAssertion assertion = step.getAssertion();
+        if (assertion == null) return;
+        if (step.getCandidateLocators() == null && step.getReusedLocator() == null) return;
+
+        extraImports.add("org.testng.Assert");
+        String element = elementRef(step, locatorFieldName, extraImports, reusedClasses);
+        String message = assertion.getMessage() == null || assertion.getMessage().isBlank()
+                ? defaultMessage(assertion, step)
+                : assertion.getMessage();
+        String quotedMessage = "\"" + JavaLiteralEscaper.escape(message) + "\"";
+
+        switch (assertion.getKind()) {
+            case VISIBLE -> {
+                extraImports.add("utilsPackage.WaitUtils");
+                stepOut.append("        Assert.assertTrue(WaitUtils.isVisible(10, ").append(element)
+                        .append("), ").append(quotedMessage).append(");\n");
+            }
+            case ENABLED -> stepOut.append("        Assert.assertTrue(").append(element)
+                    .append(".isEnabled(), ").append(quotedMessage).append(");\n");
+            case TEXT_EQUALS -> stepOut.append("        Assert.assertEquals(").append(element)
+                    .append(".getText(), \"").append(JavaLiteralEscaper.escape(expectedOf(assertion)))
+                    .append("\", ").append(quotedMessage).append(");\n");
+            case TEXT_CONTAINS -> stepOut.append("        Assert.assertTrue(").append(element)
+                    .append(".getText().contains(\"").append(JavaLiteralEscaper.escape(expectedOf(assertion)))
+                    .append("\"), ").append(quotedMessage).append(");\n");
+        }
+    }
+
+    private String expectedOf(StepAssertion assertion) {
+        return assertion.getExpected() == null ? "" : assertion.getExpected();
+    }
+
+    /** A failure with no message tells a reviewer "expected true", which tells them nothing. */
+    private String defaultMessage(StepAssertion assertion, RecordedStep step) {
+        String what = step.getActionLabel() == null || step.getActionLabel().isBlank()
+                ? "the element" : step.getActionLabel();
+        return switch (assertion.getKind()) {
+            case VISIBLE -> what + " was not visible";
+            case ENABLED -> what + " was not enabled";
+            case TEXT_EQUALS -> what + " did not read \"" + expectedOf(assertion) + "\"";
+            case TEXT_CONTAINS -> what + " did not contain \"" + expectedOf(assertion) + "\"";
+        };
     }
 
     /**
@@ -237,12 +515,7 @@ public class PageClassGenerator {
 
     /** Pushes a step's generated lines one level in, so the try block reads as a block. */
     private String indentOneLevel(CharSequence lines) {
-        StringBuilder out = new StringBuilder();
-        for (String line : lines.toString().split("\n", -1)) {
-            if (line.isEmpty()) continue;
-            out.append("    ").append(line).append("\n");
-        }
-        return out.toString();
+        return indentBy(lines, 1);
     }
 
     /**

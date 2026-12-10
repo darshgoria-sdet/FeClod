@@ -49,6 +49,22 @@ public class FlowCaptureProperties {
         private String deviceName;
         /** Matches androidPackage in Jar_Frontend_Automation's config.properties — used by the openApp/closeApp quick actions. */
         private String androidPackage;
+
+        /**
+         * UiAutomator2 driver settings sent as appium:settings[...] capabilities.
+         *
+         * These decide what the page source even contains, so they are not a tuning detail —
+         * they are the difference between a screen being automatable and not. On Jar's Rewards
+         * screen the default settings produce 58 nodes with 5 texts (only the bottom nav);
+         * allowInvisibleElements alone takes that to 110 nodes / 13 texts, and adding
+         * enableMultiWindows reaches 140 nodes / 14 texts / 9 content-descs. Compose marks a
+         * lot of real, tappable content as not-visible-to-accessibility, and without this the
+         * ranker is choosing locators from a tree that is missing most of the screen.
+         *
+         * MUST be kept in step with DriverFactory in the target repo: a locator recorded
+         * against a richer tree than the test run sees will pass here and fail there.
+         */
+        private java.util.Map<String, Object> settings = new java.util.LinkedHashMap<>();
     }
 
     @Data

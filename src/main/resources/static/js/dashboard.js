@@ -19,9 +19,27 @@ const state = {
     deviceHeight: 0,
     // The flow's try/catch blocks, so a step row can show the block it belongs to.
     tryBlocks: [],
+    // The flow's named methods, and the steps themselves — the tree is rendered from these
+    // rather than read back out of the DOM, because a tree has no row order to read.
+    methodGroups: [],
+    loops: [],
+    steps: [],
+    // Step ids, in the order they were clicked. Every bulk action re-orders them into flow
+    // order first: acting in click order would paste a selection scrambled.
+    selection: [],
+    clipboard: [],
+    // Method group ids the user has collapsed. A Set so collapsing survives a re-render.
+    collapsed: new Set(),
+    // Where the next recorded action goes, or null for the end of the flow.
+    insertBeforeStepId: null,
+    // The step just recorded, for the prompts that are about it.
+    lastRecordedStepId: null,
     // Hand edits per file, keyed by tab. A file with an entry here is no longer refreshed
     // from the generator — otherwise the next recorded step would silently discard the edit.
     edits: {},
+    // The generated text each edit started from, so the panel can tell whether the
+    // generator has moved on since — which is what used to be lost in silence.
+    editBase: {},
 };
 
 const el = (id) => document.getElementById(id);
@@ -68,6 +86,11 @@ const stepsEmpty = el('stepsEmpty');
 // Declared up here, not with the other insert-modal refs at the foot of the file:
 // updateStepCount() touches it during init, before those would have initialised.
 const appendWaitBtn = el('appendWaitBtn');
+const stepsPane = el('stepsPane');
+const previewStale = el('previewStale');
+const previewStaleText = el('previewStaleText');
+const previewKeepMineBtn = el('previewKeepMineBtn');
+const previewTakeNewBtn = el('previewTakeNewBtn');
 const pickOverlay = el('pickOverlay');
 const pickOverlayText = el('pickOverlayText');
 const paneTabs = document.querySelectorAll('.pane-tab');
@@ -297,6 +320,11 @@ disconnectBtn.addEventListener('click', guarded(async () => {
 function enterRecordingUi(flowName) {
     state.recording = true;
     state.edits = {};
+    state.editBase = {};
+    state.selection = [];
+    state.clipboard = [];
+    state.collapsed = new Set();
+    state.insertBeforeStepId = null;
     // The override button renames itself to "Generate anyway" after a blocked finish; a new
     // flow has not been blocked by anything, so it goes back to describing what it does.
     finishSkipReplayBtn.textContent = 'Generate without replaying';
@@ -401,6 +429,11 @@ async function runFinish(skipReplay) {
     }
 
     state.edits = {};
+    state.editBase = {};
+    state.selection = [];
+    state.clipboard = [];
+    state.collapsed = new Set();
+    state.insertBeforeStepId = null;
     exitRecordingUi();
     showResult(response);
 }
@@ -573,7 +606,7 @@ async function runQuickAction(method) {
     if (confirmMessage && !window.confirm(confirmMessage)) return;
 
     const resp = await api('/api/flow/step/utility', 'POST', { methodKind: method.kind });
-    addStepToLog(resp.step, displayName(method));
+    await appendStep(resp.step);
     applyPreview(resp.preview);
 }
 
@@ -600,6 +633,7 @@ changeOutputBtn.addEventListener('click', guarded(async () => {
     const info = await refreshOutputPath();
     outputPathInput.value = info.repoPath || '';
     renderDestinations(info.destinations);
+    await renderRecentOutputPaths();
     outputModal.classList.remove('hidden');
 }));
 
@@ -754,12 +788,15 @@ actionSearch.addEventListener('input', () => renderMethods(actionSearch.value));
 // --- Pane tabs ---
 
 paneTabs.forEach(tab => {
-    tab.addEventListener('click', () => {
+    tab.addEventListener('click', guarded(async () => {
         paneTabs.forEach(t => t.classList.remove('active'));
         tab.classList.add('active');
         document.querySelectorAll('.pane').forEach(p => p.classList.add('hidden'));
         el(tab.dataset.pane).classList.remove('hidden');
-    });
+        // Built on open rather than kept in step with every edit: it is a view of the flow, and
+        // a stale view of locators is exactly the thing this panel exists to prevent.
+        if (tab.dataset.pane === 'locatorsPane') await refreshFlowLocators();
+    }));
 });
 
 function showPane(paneId) {
@@ -791,6 +828,7 @@ function openParamModal(method) {
     activeParamMethod = method;
     collected = { elements: [], scalars: [] };
     pendingParam = null;
+    gesture.pickMode = false;
 
     paramModalTitle.textContent = shortCallName(method.fullyQualifiedCall);
     paramModalDesc.textContent = method.manualOnDevice
@@ -863,6 +901,23 @@ function buildElementPicker(param) {
         box.appendChild(kindSelect);
         box.appendChild(input);
         box.appendChild(addBtn);
+
+        // The element is below the fold, which is the whole reason this method exists — but
+        // "below the fold" is not "unreachable". Scrolling to it and tapping it gives a real
+        // ranked locator with a real match count, where typing its text gives a guess. The
+        // scrolling itself is navigation and is deliberately not recorded as a step.
+        const scrollPick = document.createElement('button');
+        scrollPick.textContent = 'Scroll to it & tap';
+        scrollPick.title = 'Drag on the phone to scroll — nothing is recorded — then tap the element';
+        scrollPick.addEventListener('click', () => {
+            pendingParam = { param, chosenEl: chosen };
+            gesture.pickMode = true;
+            paramModal.classList.add('hidden');
+            pickOverlayText.textContent =
+                'Drag to scroll (not recorded), then tap: ' + param.prompt;
+            pickOverlay.classList.remove('hidden');
+        });
+        box.appendChild(scrollPick);
     } else {
         const tapBtn = document.createElement('button');
         tapBtn.textContent = 'Pick on screen';
@@ -941,6 +996,7 @@ paramCancelBtn.addEventListener('click', () => {
     pickOverlay.classList.add('hidden');
     activeParamMethod = null;
     pendingParam = null;
+    gesture.pickMode = false;
 });
 
 paramConfirmBtn.addEventListener('click', guarded(async () => {
@@ -954,14 +1010,14 @@ paramConfirmBtn.addEventListener('click', guarded(async () => {
     const resp = await api('/api/flow/step/utility', 'POST',
         { methodKind: method.kind, args: collected });
     paramModal.classList.add('hidden');
-    addStepToLog(resp.step, displayName(method));
+    await appendStep(resp.step);
     applyPreview(resp.preview);
     activeParamMethod = null;
 }));
 
 // --- Locator reuse prompt ---
 
-let pendingReuse = null; // {stepIndex, ref}
+let pendingReuse = null; // {stepId, ref}
 
 /** Locator values come back in their Java-source form, so a repo xpath reads as //x[@text=\"Go To Home\"] — show QA the real string instead. */
 function unescapeJavaLiteral(value) {
@@ -969,9 +1025,14 @@ function unescapeJavaLiteral(value) {
     return value.replace(/\\"/g, '"').replace(/\\n/g, ' ').replace(/\\\\/g, '\\');
 }
 
-function maybeShowReuse(existingLocator) {
+/**
+ * @param stepId the step this is about. Defaults to the step just recorded, which used to be
+ *               read as "the last row in the list" — wrong the moment recording is aimed into
+ *               the middle of a flow, where the new step is not the last one.
+ */
+function maybeShowReuse(existingLocator, stepId) {
     if (!existingLocator) return;
-    pendingReuse = { stepIndex: stepsList.children.length - 1, ref: existingLocator };
+    pendingReuse = { stepId: stepId || state.lastRecordedStepId, ref: existingLocator };
     const also = (existingLocator.alsoDeclaredIn || []);
     const alsoText = also.length ? ` It is also declared in ${also.join(', ')}.` : '';
     const how = existingLocator.equivalentNotExact
@@ -985,7 +1046,7 @@ function maybeShowReuse(existingLocator) {
 }
 
 reuseAcceptBtn.addEventListener('click', guarded(async () => {
-    const resp = await api(`/api/flow/step/${pendingReuse.stepIndex}/reuse-locator`, 'POST', pendingReuse.ref);
+    const resp = await api(`/api/flow/step/${pendingReuse.stepId}/reuse-locator`, 'POST', pendingReuse.ref);
     reuseModal.classList.add('hidden');
     applyPreview(resp.preview);
     pendingReuse = null;
@@ -1036,21 +1097,36 @@ function imageGeometry() {
     };
 }
 
+/**
+ * A point on the mirror in device pixels, or null when the point is in the letterbox padding
+ * rather than on the screen.
+ *
+ * Pulled out of the click handler so gestures use exactly the same mapping. Two conversions
+ * would be two chances for a swipe to start somewhere a tap would not.
+ */
+function toDevicePoint(clientX, clientY) {
+    const geo = imageGeometry();
+    if (!geo) return null;
+    const { rect, drawnWidth, drawnHeight, offsetX, offsetY, deviceW, deviceH } = geo;
+    const xInImage = clientX - rect.left - offsetX;
+    const yInImage = clientY - rect.top - offsetY;
+    if (xInImage < 0 || yInImage < 0 || xInImage > drawnWidth || yInImage > drawnHeight) return null;
+    return {
+        x: Math.round((xInImage / drawnWidth) * deviceW),
+        y: Math.round((yInImage / drawnHeight) * deviceH),
+    };
+}
+
 screenImg.addEventListener('click', guarded(async (ev) => {
     if (!state.connected) return;
+    // A gesture ends in a click event too. Without this, every swipe would also fire a tap at
+    // wherever the finger came to rest.
+    if (gesture.suppressNextClick) { gesture.suppressNextClick = false; return; }
 
-    const geo = imageGeometry();
-    if (!geo) return;
-    const { rect, drawnWidth, drawnHeight, offsetX, offsetY, deviceW, deviceH } = geo;
-
-    const clickXInImage = ev.clientX - rect.left - offsetX;
-    const clickYInImage = ev.clientY - rect.top - offsetY;
-    if (clickXInImage < 0 || clickYInImage < 0 || clickXInImage > drawnWidth || clickYInImage > drawnHeight) {
-        return; // clicked in the letterbox padding, not on the actual screen
-    }
-
-    const deviceX = Math.round((clickXInImage / drawnWidth) * deviceW);
-    const deviceY = Math.round((clickYInImage / drawnHeight) * deviceH);
+    const point = toDevicePoint(ev.clientX, ev.clientY);
+    if (!point) return;
+    const deviceX = point.x;
+    const deviceY = point.y;
 
     // The inspector is a read-only view of the phone. A click there selects the element under
     // the finger and nothing else: it must not drive the device, because the screen being
@@ -1072,6 +1148,9 @@ screenImg.addEventListener('click', guarded(async (ev) => {
             addElement(pendingParam.param, resolved, label, pendingParam.chosenEl);
         }
         pendingParam = null;
+        // Back to recording gestures: a scroll made after this point is a step of the flow
+        // again, and leaving pick mode on would silently swallow it.
+        gesture.pickMode = false;
         pickOverlay.classList.add('hidden');
         paramModal.classList.remove('hidden');
         return;
@@ -1111,13 +1190,13 @@ labelConfirmBtn.addEventListener('click', guarded(async () => {
             resp = await api('/api/flow/step/tap', 'POST', {
                 x: pendingClick.x, y: pendingClick.y, actionLabel: label,
             });
-            addStepToLog(resp.step, `Tap: ${label}`);
+            await appendStep(resp.step);
         } else {
             const value = inputValueField.value;
             resp = await api('/api/flow/step/input', 'POST', {
                 x: pendingClick.x, y: pendingClick.y, actionLabel: label, value,
             });
-            addStepToLog(resp.step, `Input "${value}" into: ${label}`);
+            await appendStep(resp.step);
         }
         maybeShowSuggestion(resp.suggestedExistingMethod);
         maybeShowReuse(resp.existingLocator);
@@ -1130,14 +1209,14 @@ labelConfirmBtn.addEventListener('click', guarded(async () => {
 
 scrollDownBtn.addEventListener('click', guarded(async () => {
     const resp = await api('/api/flow/step/scroll', 'POST', { down: true });
-    addStepToLog(resp.step, 'Scrolled down');
+    await appendStep(resp.step);
     maybeShowSuggestion(resp.suggestedExistingMethod);
     applyPreview(resp.preview);
 }));
 
 scrollUpBtn.addEventListener('click', guarded(async () => {
     const resp = await api('/api/flow/step/scroll', 'POST', { down: false });
-    addStepToLog(resp.step, 'Scrolled up');
+    await appendStep(resp.step);
     maybeShowSuggestion(resp.suggestedExistingMethod);
     applyPreview(resp.preview);
 }));
@@ -1146,7 +1225,7 @@ newScreenBtn.addEventListener('click', guarded(async () => {
     const screenName = prompt('Name this screen (e.g. InstantSaveNewScreen):');
     if (!screenName) return;
     const resp = await api('/api/flow/step/screen-boundary', 'POST', { screenName });
-    addStepToLog(resp.step, `--- Screen: ${screenName} ---`);
+    await appendStep(resp.step);
     applyPreview(resp.preview);
 }));
 
@@ -1157,11 +1236,11 @@ undoBtn.addEventListener('click', guarded(async () => {
     applyPreview(resp.preview);
 }));
 
-let pendingSuggestionStepIndex = null;
+let pendingSuggestionStepId = null;
 
 function maybeShowSuggestion(suggestion) {
     if (!suggestion) return;
-    pendingSuggestionStepIndex = stepsList.children.length - 1;
+    pendingSuggestionStepId = state.lastRecordedStepId;
     suggestionText.textContent = `We already have a method for this: ${suggestion.humanDescription}. Use it instead of writing new logic?`;
     suggestionBox.dataset.methodKind = suggestion.kind;
     suggestionBox.classList.remove('hidden');
@@ -1169,7 +1248,7 @@ function maybeShowSuggestion(suggestion) {
 
 acceptSuggestionBtn.addEventListener('click', guarded(async () => {
     const kind = suggestionBox.dataset.methodKind;
-    await api(`/api/flow/step/${pendingSuggestionStepIndex}/accept-reuse`, 'POST', { methodKind: kind });
+    await api(`/api/flow/step/${pendingSuggestionStepId}/accept-reuse`, 'POST', { methodKind: kind });
     suggestionBox.classList.add('hidden');
     await refreshPreview();
 }));
@@ -1178,125 +1257,577 @@ declineSuggestionBtn.addEventListener('click', () => {
     suggestionBox.classList.add('hidden');
 });
 
-function addStepToLog(step, text) {
-    const li = document.createElement('li');
-    li.className = 'step-item';
+// --- The step list, as a tree -----------------------------------------------------------
+//
+// A flat list of forty rows cannot show what a flow is made of. The structure is real and it
+// is already in the data — which named method a step belongs to, which try/catch, which screen
+// it happened on — and a list that flattens all of it leaves the reader reconstructing it from
+// badges on each row. Rendered as a tree, a method is a thing you can collapse, a try block is
+// visibly a block, and a screen is a heading rather than a row of dashes.
+//
+// Rows address steps by id, never by position. Position changes whenever anybody edits
+// anything, and in a tree a row has no single position to read off the DOM at all.
 
-    // Dragging reorders the flow. The handle is explicit rather than making the whole row
-    // draggable, because the row also carries four buttons and a text selection people use.
-    li.draggable = false;
+/** Rebuilds the whole tree. Cheap enough at flow sizes, and the only way to get nesting right. */
+function renderSteps(flow) {
+    const steps = Array.isArray(flow) ? flow : (flow.steps || []);
+    if (!Array.isArray(flow)) {
+        state.tryBlocks = flow.tryBlocks || [];
+        state.methodGroups = flow.methodGroups || [];
+        state.loops = flow.loops || [];
+        state.insertBeforeStepId = flow.insertBeforeStepId || null;
+    }
+    state.steps = steps;
+    // A selection that survives a re-render must not keep ids that are no longer in the flow,
+    // or a later bulk action would silently act on fewer steps than the count says.
+    const present = new Set(steps.map(s => s.id));
+    state.selection = state.selection.filter(id => present.has(id));
+
+    stepsList.innerHTML = '';
+    let rootTarget = stepsList;
+    let groupNode = null;
+    let groupId = null;
+    let loopNodes = new Map();
+    const tryNodes = new Map();
+
+    steps.forEach((step, position) => {
+        // Level 1: the named method. Steps outside every method sit at the root.
+        const stepGroup = step.methodGroup || null;
+        if (stepGroup !== groupId) {
+            groupId = stepGroup;
+            groupNode = groupId ? methodNode(groupId) : null;
+            if (groupNode) stepsList.appendChild(groupNode.wrapper);
+            tryNodes.clear();
+            loopNodes.clear();
+        }
+        let target = groupNode ? groupNode.body : rootTarget;
+
+        // Level 2: the loop. Outside the try, matching the generated code — the model refuses a
+        // selection that would cut either in half, so they can never genuinely interleave.
+        if (step.loopGroup) {
+            if (!loopNodes.has(step.loopGroup)) {
+                const node = loopNode(step.loopGroup);
+                target.appendChild(node.wrapper);
+                loopNodes.set(step.loopGroup, node);
+            }
+            target = loopNodes.get(step.loopGroup).body;
+        }
+
+        // Level 3: the try/catch. A catch step can sit anywhere in flow order, so blocks are
+        // looked up by id rather than assumed to be contiguous.
+        const blockId = step.tryGroup || step.catchGroup || null;
+        if (blockId) {
+            if (!tryNodes.has(blockId)) {
+                const node = tryNode(blockId);
+                target.appendChild(node.wrapper);
+                tryNodes.set(blockId, node);
+            }
+            const node = tryNodes.get(blockId);
+            target = step.catchGroup ? node.catchBody : node.tryBody;
+        }
+
+        // Level 3: the screen, as a heading inside whatever container we are in. Not a
+        // container of its own: a method can span screens and a screen can span methods, and
+        // two overlapping hierarchies cannot both be the tree.
+        if (step.actionType === 'SCREEN_BOUNDARY') {
+            target.appendChild(screenHeading(step, position));
+            return;
+        }
+        target.appendChild(insertBar(step.id));
+        target.appendChild(stepRow(step, position));
+    });
+
+    stepsList.appendChild(insertBar(null));
+    updateStepCount();
+    syncEditingUi();
+}
+
+/** The collapsible node for one named method — what becomes a method on the Page class. */
+function methodNode(groupId) {
+    const group = (state.methodGroups || []).find(g => g.id === groupId);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'tree-method';
+    wrapper.dataset.groupId = groupId;
+
+    const head = document.createElement('div');
+    head.className = 'tree-head';
+
+    const twist = document.createElement('button');
+    twist.className = 'tree-twist';
+    twist.textContent = state.collapsed.has(groupId) ? '▸' : '▾';
+    twist.title = 'Collapse or expand this method';
+    twist.addEventListener('click', () => {
+        if (state.collapsed.has(groupId)) state.collapsed.delete(groupId);
+        else state.collapsed.add(groupId);
+        renderSteps(state.steps);
+    });
+    head.appendChild(twist);
+
+    const name = document.createElement('span');
+    name.className = 'tree-method-name';
+    name.textContent = (group ? methodIdentifier(group.name) : 'method') + '()';
+    name.title = group && group.note ? group.note : 'A method of its own on the generated Page class';
+    head.appendChild(name);
+
+    const count = document.createElement('span');
+    count.className = 'tree-count';
+    count.textContent = String(state.steps.filter(s => s.methodGroup === groupId).length);
+    head.appendChild(count);
+
+    const rename = document.createElement('button');
+    rename.className = 'link-btn tree-act';
+    rename.textContent = 'rename';
+    rename.addEventListener('click', guarded(async () => {
+        const next = window.prompt('Method name:', group ? group.name : '');
+        if (!next || !next.trim()) return;
+        const resp = await api(`/api/flow/method-group/${groupId}/rename`, 'POST', { name: next.trim() });
+        await reloadFlow(resp.preview);
+    }));
+    head.appendChild(rename);
+
+    const dissolve = document.createElement('button');
+    dissolve.className = 'link-btn tree-act';
+    dissolve.textContent = 'ungroup';
+    dissolve.title = 'Put these steps back in the flow’s own method. The steps stay where they are.';
+    dissolve.addEventListener('click', guarded(async () => {
+        const resp = await api(`/api/flow/method-group/${groupId}`, 'DELETE');
+        await reloadFlow(resp.preview);
+    }));
+    head.appendChild(dissolve);
+
+    wrapper.appendChild(head);
+    const body = document.createElement('div');
+    body.className = 'tree-body';
+    if (state.collapsed.has(groupId)) body.classList.add('hidden');
+    wrapper.appendChild(body);
+    return { wrapper, body };
+}
+
+/** The node for one loop, showing what it repeats and how many times. */
+function loopNode(loopId) {
+    const loop = (state.loops || []).find(l => l.id === loopId);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'tree-loop';
+
+    const head = document.createElement('div');
+    head.className = 'tree-head';
+    const label = document.createElement('span');
+    label.className = 'tree-loop-label';
+    label.textContent = `repeat \u00d7${loop ? loop.times : '?'}`;
+    head.appendChild(label);
+
+    if (loop && loop.note) {
+        const note = document.createElement('span');
+        note.className = 'tree-try-note';
+        note.textContent = loop.note;
+        head.appendChild(note);
+    }
+
+    const times = document.createElement('button');
+    times.className = 'link-btn tree-act';
+    times.textContent = 'how many';
+    times.addEventListener('click', guarded(async () => {
+        const next = window.prompt('How many times should these steps run?', loop ? loop.times : 3);
+        const parsed = parseInt(next, 10);
+        if (isNaN(parsed) || parsed < 2) { if (next !== null) showError('Give it 2 or more'); return; }
+        const ids = state.steps.filter(s => s.loopGroup === loopId).map(s => s.id);
+        await api(`/api/flow/loop/${loopId}`, 'DELETE');
+        const resp = await api('/api/flow/loop', 'POST',
+            { stepIds: ids, times: parsed, note: loop ? loop.note : null });
+        await reloadFlow(resp.preview);
+    }));
+    head.appendChild(times);
+
+    const remove = document.createElement('button');
+    remove.className = 'link-btn tree-act';
+    remove.textContent = 'stop repeating';
+    remove.addEventListener('click', guarded(async () => {
+        const resp = await api(`/api/flow/loop/${loopId}`, 'DELETE');
+        await reloadFlow(resp.preview);
+    }));
+    head.appendChild(remove);
+
+    wrapper.appendChild(head);
+    const body = document.createElement('div');
+    body.className = 'tree-body tree-loop-body';
+    wrapper.appendChild(body);
+    return { wrapper, body };
+}
+
+/** The node for one try/catch, with its try half and its catch half shown as what they are. */
+function tryNode(blockId) {
+    const block = (state.tryBlocks || []).find(b => b.id === blockId);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'tree-try';
+
+    const head = document.createElement('div');
+    head.className = 'tree-head';
+    const label = document.createElement('span');
+    label.className = 'tree-try-label';
+    label.textContent = 'try';
+    head.appendChild(label);
+
+    const note = document.createElement('span');
+    note.className = 'tree-try-note';
+    note.textContent = block && block.note ? block.note
+        : (block && block.onFailure === 'CONTINUE' ? 'optional — logs and carries on' : 'try/catch');
+    head.appendChild(note);
+
+    const onFailure = document.createElement('span');
+    onFailure.className = 'tree-badge';
+    onFailure.textContent = block ? ({
+        CONTINUE: 'carries on',
+        FAIL_WITH_MESSAGE: 'fails with your message',
+        RUN_RECOVERY_STEPS: 'runs a backup route',
+    }[block.onFailure] || block.onFailure) : '';
+    head.appendChild(onFailure);
+
+    const remove = document.createElement('button');
+    remove.className = 'link-btn tree-act';
+    remove.textContent = 'unwrap';
+    remove.addEventListener('click', guarded(async () => {
+        const resp = await api('/api/flow/try-block/' + blockId, 'DELETE');
+        await reloadFlow(resp.preview);
+    }));
+    head.appendChild(remove);
+    wrapper.appendChild(head);
+
+    const tryBody = document.createElement('div');
+    tryBody.className = 'tree-body';
+    wrapper.appendChild(tryBody);
+
+    const catchHead = document.createElement('div');
+    catchHead.className = 'tree-head tree-catch-head';
+    catchHead.textContent = 'catch';
+    const catchBody = document.createElement('div');
+    catchBody.className = 'tree-body tree-catch-body';
+    // Only shown when there is a backup route to show: an empty "catch" heading on every
+    // optional-screen block would be noise on the commonest case.
+    const hasRecovery = state.steps.some(s => s.catchGroup === blockId);
+    if (hasRecovery) {
+        wrapper.appendChild(catchHead);
+        wrapper.appendChild(catchBody);
+    }
+    return { wrapper, tryBody, catchBody };
+}
+
+/** A screen boundary, as a heading rather than a row of dashes. */
+function screenHeading(step, position) {
+    const row = document.createElement('div');
+    row.className = 'tree-screen';
+    row.dataset.stepId = step.id;
+
+    const name = document.createElement('span');
+    name.className = 'tree-screen-name';
+    name.textContent = step.screenName || '(unnamed screen)';
+    row.appendChild(name);
+
+    const rename = document.createElement('button');
+    rename.className = 'link-btn tree-act';
+    rename.textContent = 'rename';
+    rename.addEventListener('click', guarded(async () => {
+        const next = window.prompt('Screen name:', step.screenName || '');
+        if (!next || !next.trim()) return;
+        const resp = await api(`/api/flow/step/${step.id}/label`, 'POST', { label: next.trim() });
+        await reloadFlow(resp.preview);
+    }));
+    row.appendChild(rename);
+
+    const remove = document.createElement('button');
+    remove.className = 'step-remove';
+    remove.textContent = '×';
+    remove.title = 'Remove this screen marker';
+    remove.addEventListener('click', guarded(async () => {
+        const resp = await api('/api/flow/step/' + step.id, 'DELETE');
+        await reloadFlow(resp.preview);
+    }));
+    row.appendChild(remove);
+    row.appendChild(insertBarInline(step.id));
+    return row;
+}
+
+/**
+ * The place between two steps where the next recorded action will land.
+ *
+ * Also the drop target when dragging, so the line you see while dragging and the line you
+ * click to aim recording are the same object — one idea, not two.
+ */
+function insertBar(beforeStepId) {
+    const bar = document.createElement('div');
+    bar.className = 'insert-bar';
+    bar.dataset.before = beforeStepId === null ? '' : beforeStepId;
+    if ((state.insertBeforeStepId || null) === (beforeStepId || null) && state.insertBeforeStepId) {
+        bar.classList.add('insert-bar-active');
+    }
+    const hit = document.createElement('button');
+    hit.className = 'insert-bar-hit';
+    hit.title = beforeStepId
+        ? 'Record the next action here instead of at the end'
+        : 'Record at the end of the flow (the default)';
+    hit.textContent = '+';
+    hit.addEventListener('click', guarded(async () => {
+        await setInsertCursor(beforeStepId);
+    }));
+    bar.appendChild(hit);
+    return bar;
+}
+
+function insertBarInline(beforeStepId) {
+    const bar = insertBar(beforeStepId);
+    bar.classList.add('insert-bar-inline');
+    return bar;
+}
+
+/** One step. */
+function stepRow(step, position) {
+    const li = document.createElement('div');
+    li.className = 'step-item';
+    li.dataset.stepId = step.id;
+    if (state.selection.includes(step.id)) li.classList.add('step-selected');
+    if (step.disabled) li.classList.add('step-muted');
+    if (step.catchGroup) li.classList.add('step-backup');
+
     const grip = document.createElement('span');
     grip.className = 'step-grip';
-    grip.textContent = '\u2630';
-    grip.title = 'Drag to move this step';
-    grip.addEventListener('mousedown', () => { li.draggable = true; });
-    grip.addEventListener('mouseup', () => { li.draggable = false; });
+    grip.textContent = '☰';
+    grip.title = 'Drag to move. Dragging a selected step moves the whole selection.';
+    grip.addEventListener('pointerdown', (ev) => beginDrag(ev, step.id));
     li.appendChild(grip);
-    attachDragHandlers(li);
-
-    // "Insert before this step". It lives inside the row rather than as a divider between
-    // rows because deleting a step finds its position with indexOf on this list's children —
-    // a divider element would silently shift every index by one.
-    const insertBefore = document.createElement('button');
-    insertBefore.className = 'step-insert';
-    insertBefore.textContent = '+';
-    insertBefore.title = 'Insert a wait before this step';
-    insertBefore.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        openInsertModal([...stepsList.children].indexOf(li));
-    });
-    li.appendChild(insertBefore);
 
     const index = document.createElement('span');
     index.className = 'step-index';
-    index.textContent = String(stepsList.children.length + 1);
+    index.textContent = String(position + 1);
     li.appendChild(index);
 
-    if (step && step.screenshotThumbnailBase64) {
+    if (step.screenshotThumbnailBase64) {
         const img = document.createElement('img');
         img.className = 'step-thumb';
         img.src = 'data:image/png;base64,' + step.screenshotThumbnailBase64;
         li.appendChild(img);
     }
 
-    const span = document.createElement('span');
-    span.className = 'step-text';
-    span.textContent = text;
-    li.appendChild(span);
+    const text = document.createElement('span');
+    text.className = 'step-text';
+    text.textContent = stepLabel(step);
+    li.appendChild(text);
+
+    if (step.assertion) {
+        const badge = document.createElement('span');
+        badge.className = 'tree-badge badge-check';
+        badge.textContent = assertionLabel(step.assertion);
+        badge.title = 'Checked right here, not only at the end of the flow';
+        li.appendChild(badge);
+    }
+
+    if (step.parameterName) {
+        const badge = document.createElement('span');
+        badge.className = 'tree-badge badge-param';
+        badge.textContent = step.parameterName;
+        badge.title = 'Fed from the data rows instead of the value recorded here';
+        li.appendChild(badge);
+    }
+
+    if (step.note) {
+        const noteMark = document.createElement('span');
+        noteMark.className = 'step-note';
+        noteMark.textContent = step.note;
+        li.appendChild(noteMark);
+    }
 
     // Derived from the step's own data rather than from the response that created it, so the
-    // mark survives every re-render — deleting another step must not quietly un-flag this one.
+    // mark survives every re-render.
     const risk = locatorRisk(step);
     if (risk) {
         li.classList.add('step-risky');
         const mark = document.createElement('span');
         mark.className = 'step-warn';
-        mark.textContent = '\u26a0';
+        mark.textContent = '⚠';
         mark.title = risk;
         li.appendChild(mark);
     }
 
-    // Only steps that own an element can be re-pointed. A scroll or a Back press has no
-    // locator of its own, so offering the button there would be a dead end.
-    if (step && step.candidateLocators && step.candidateLocators.length) {
-        const relocate = document.createElement('button');
-        relocate.className = 'step-locator';
-        relocate.textContent = 'locator';
-        relocate.title = 'Pick a different locator for this element';
-        relocate.addEventListener('click', guarded(async () => {
-            const index = [...stepsList.children].indexOf(li);
-            await retargetStep(index, text);
-        }));
-        li.appendChild(relocate);
+    const tools = document.createElement('span');
+    tools.className = 'step-tools';
+
+    if (step.actionType === 'TAP' || step.actionType === 'INPUT' || step.actionType === 'SCREEN_BOUNDARY') {
+        tools.appendChild(toolButton('rename', 'Rename this step — the name becomes the locator field name',
+            async () => {
+                const next = window.prompt('Step name:', step.actionLabel || '');
+                if (!next || !next.trim()) return;
+                const resp = await api(`/api/flow/step/${step.id}/label`, 'POST', { label: next.trim() });
+                await reloadFlow(resp.preview);
+            }));
     }
 
-    if (step && step.catchGroup) {
-        li.classList.add('step-backup');
-        li.title = 'A backup step — runs only if its try block fails';
+    if (step.candidateLocators && step.candidateLocators.length) {
+        tools.appendChild(toolButton('locator', 'Pick a different locator for this element', async () => {
+            await retargetStep(step.id, stepLabel(step));
+        }));
     }
 
-    const block = blockFor(step);
-    if (block) {
-        li.classList.add('step-wrapped');
-        const tryBtn = document.createElement('button');
-        tryBtn.className = 'step-try';
-        tryBtn.textContent = 'try';
-        tryBtn.title = block.onFailure === 'CONTINUE'
-            ? 'In a try/catch that logs and carries on — click to remove the wrapper'
-            : 'In a try/catch that fails with your message — click to remove the wrapper';
-        tryBtn.addEventListener('click', guarded(async () => {
-            const resp = await api('/api/flow/try-block/' + block.id, 'DELETE');
-            const current = await api('/api/flow/current');
-            renderSteps(current);
-            applyPreview(resp.preview);
-        }));
-        li.appendChild(tryBtn);
-    } else {
-        const tryBtn = document.createElement('button');
-        tryBtn.className = 'step-try';
-        tryBtn.textContent = 'try';
-        tryBtn.title = 'Wrap this step (and optionally the ones after it) in try/catch';
-        tryBtn.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            openTryModal([...stepsList.children].indexOf(li));
-        });
-        li.appendChild(tryBtn);
+    if (step.candidateLocators && step.candidateLocators.length || step.reusedLocator) {
+        tools.appendChild(toolButton(step.assertion ? 'check \u2713' : 'check',
+            'Assert something here, rather than only at the end of the flow',
+            async () => openAssertModal(step)));
     }
+
+    if (step.actionType === 'INPUT') {
+        tools.appendChild(toolButton(step.parameterName ? 'param \u2713' : 'param',
+            'Make this typed value a parameter, so the flow can run once per row of data',
+            async () => {
+                const next = window.prompt(
+                    'Parameter name (empty to go back to the recorded value):',
+                    step.parameterName || '');
+                if (next === null) return;
+                const resp = await api(`/api/flow/step/${step.id}/parameter`, 'POST', { label: next });
+                await reloadFlow(resp.preview);
+            }));
+    }
+
+    tools.appendChild(toolButton('note', 'Add a comment that appears above this step in the generated code',
+        async () => {
+            const next = window.prompt('Comment for the generated code:', step.note || '');
+            if (next === null) return;
+            const resp = await api(`/api/flow/step/${step.id}/note`, 'POST', { label: next });
+            await reloadFlow(resp.preview);
+        }));
+
+    tools.appendChild(toolButton(step.disabled ? 'unmute' : 'mute',
+        step.disabled
+            ? 'Put this step back into the test'
+            : 'Keep this step but leave it out of the test and out of Replay',
+        async () => {
+            const resp = await api('/api/flow/steps/disabled', 'POST',
+                { stepIds: [step.id], disabled: !step.disabled });
+            await reloadFlow(resp.preview);
+        }));
+
+    if (!step.tryGroup && !step.catchGroup) {
+        tools.appendChild(toolButton('try', 'Wrap this step (and the ones after it) in try/catch',
+            async () => openTryModal(step.id)));
+    }
+    li.appendChild(tools);
 
     const remove = document.createElement('button');
     remove.className = 'step-remove';
-    remove.textContent = '\u00d7';
+    remove.textContent = '×';
     remove.title = 'Remove this step';
-    // Captured at click time, not at render time: every row re-renders after a delete, so an
-    // index baked in now would be stale the moment any other row is removed.
     remove.addEventListener('click', guarded(async () => {
-        const index = [...stepsList.children].indexOf(li);
-        await deleteStep(index, stepsList.children.length);
+        await deleteStep(step.id);
     }));
     li.appendChild(remove);
 
-    stepsList.appendChild(li);
-    updateStepCount();
+    // Selection: plain click selects, cmd/ctrl adds, shift extends. The buttons stop their own
+    // clicks, so pressing one never also changes what is selected.
+    li.addEventListener('click', (ev) => {
+        if (ev.target.closest('button') || ev.target.classList.contains('step-grip')) return;
+        selectStep(step.id, ev);
+    });
+    return li;
+}
+
+function toolButton(label, title, handler) {
+    const button = document.createElement('button');
+    button.className = 'step-tool';
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener('click', guarded(async (ev) => {
+        ev.stopPropagation();
+        await handler();
+    }));
+    return button;
+}
+
+function assertionLabel(assertion) {
+    return {
+        VISIBLE: 'is visible',
+        ENABLED: 'is enabled',
+        TEXT_EQUALS: `= "${assertion.expected || ''}"`,
+        TEXT_CONTAINS: `has "${assertion.expected || ''}"`,
+    }[assertion.kind] || 'checked';
+}
+
+/** Mirrors NameUtils.toMethodName closely enough to show QA the identifier they will get. */
+function methodIdentifier(name) {
+    const field = toFieldName(name || '');
+    return field || 'method';
+}
+
+// --- Selection ---------------------------------------------------------------------------
+
+function selectStep(stepId, ev) {
+    const order = state.steps.filter(s => s.actionType !== 'SCREEN_BOUNDARY').map(s => s.id);
+    if (ev && (ev.metaKey || ev.ctrlKey)) {
+        const at = state.selection.indexOf(stepId);
+        if (at >= 0) state.selection.splice(at, 1);
+        else state.selection.push(stepId);
+    } else if (ev && ev.shiftKey && state.selection.length) {
+        const anchor = order.indexOf(state.selection[state.selection.length - 1]);
+        const here = order.indexOf(stepId);
+        if (anchor >= 0 && here >= 0) {
+            const [from, to] = anchor <= here ? [anchor, here] : [here, anchor];
+            state.selection = order.slice(from, to + 1);
+        }
+    } else {
+        state.selection = state.selection.length === 1 && state.selection[0] === stepId ? [] : [stepId];
+    }
+    renderSteps(state.steps);
+}
+
+/** Selection in flow order, which is the order every bulk action has to apply in. */
+function selectedInOrder() {
+    const chosen = new Set(state.selection);
+    return state.steps.filter(s => chosen.has(s.id)).map(s => s.id);
+}
+
+function syncEditingUi() {
+    const n = state.selection.length;
+    selectionCount.textContent = n === 1 ? '1 step selected' : `${n} steps selected`;
+    selectionCount.classList.toggle('hidden', n === 0);
+    [groupSelectedBtn, copySelectedBtn, muteSelectedBtn, deleteSelectedBtn, clearSelectionBtn,
+        loopSelectedBtn, saveFragmentBtn]
+        .forEach(button => { button.disabled = n === 0; });
+    pasteSelectedBtn.disabled = !state.clipboard.length;
+    pasteSelectedBtn.textContent = state.clipboard.length
+        ? `Paste ${state.clipboard.length}` : 'Paste';
+
+    const cursorStep = state.steps.find(s => s.id === state.insertBeforeStepId);
+    insertCursorNote.classList.toggle('hidden', !cursorStep);
+    if (cursorStep) {
+        insertCursorNote.textContent =
+            `Recording into the flow before step ${state.steps.indexOf(cursorStep) + 1} — ${stepLabel(cursorStep)}`;
+    }
+    refreshHistoryButtons();
+}
+
+async function setInsertCursor(beforeStepId) {
+    const resp = await api('/api/flow/insert-cursor', 'POST', { beforeStepId: beforeStepId || null });
+    state.insertBeforeStepId = resp.insertBeforeStepId || null;
+    renderSteps(state.steps);
+}
+
+/** The flow as the server has it. Every edit goes through here, so the tree is never a guess. */
+async function reloadFlow(preview) {
+    const current = await api('/api/flow/current');
+    renderSteps(current);
+    if (preview) applyPreview(preview);
+    else await refreshPreview();
+}
+
+async function refreshHistoryButtons() {
+    if (!state.recording) {
+        historyUndoBtn.disabled = true;
+        historyRedoBtn.disabled = true;
+        return;
+    }
+    try {
+        const h = await api('/api/flow/history');
+        historyUndoBtn.disabled = !h.canUndo;
+        historyRedoBtn.disabled = !h.canRedo;
+    } catch (e) {
+        historyUndoBtn.disabled = true;
+        historyRedoBtn.disabled = true;
+    }
 }
 
 /**
@@ -1328,10 +1859,9 @@ function maybeWarnAboutLocator(warning) {
 }
 
 function updateStepCount() {
-    const n = stepsList.children.length;
+    const n = (state.steps || []).length;
     stepCount.textContent = String(n);
     appendWaitBtn.classList.toggle('hidden', n === 0);
-    stepsEmpty.classList.toggle('hidden', n > 0 || !state.recording === false && n > 0);
     stepsEmpty.classList.toggle('hidden', n > 0);
 }
 
@@ -1345,7 +1875,27 @@ function stepLabel(step) {
         const method = allMethods.find(m => m.kind === step.utilityMethodKind);
         return method ? displayName(method) : 'Utility call';
     }
+    if (step.actionType === 'INPUT') {
+        return `INPUT "${step.inputValue || ''}" into: ${step.actionLabel || ''}`;
+    }
     return `${step.actionType}: ${step.actionLabel || ''}`;
+}
+
+/**
+ * Appends a freshly recorded step.
+ *
+ * Re-reads the flow when recording is aimed into the middle of it, because then the server has
+ * put the step somewhere a local push to the end would get wrong — and a step list that
+ * disagrees with the generated code is worse than a slower one.
+ */
+async function appendStep(step) {
+    if (step) state.lastRecordedStepId = step.id;
+    if (state.insertBeforeStepId) {
+        await reloadFlow(null);
+        return;
+    }
+    state.steps = (state.steps || []).concat([step]);
+    renderSteps(state.steps);
 }
 
 /**
@@ -1354,34 +1904,254 @@ function stepLabel(step) {
  * thing that can actually tell you whether the flow still works. Removing the last step is
  * just undo, so it needs no warning.
  */
-async function deleteStep(index, total) {
-    if (index < total - 1) {
+async function deleteStep(stepId) {
+    const position = state.steps.findIndex(s => s.id === stepId);
+    const total = state.steps.length;
+    if (position >= 0 && position < total - 1) {
         const ok = window.confirm(
-            `Remove step ${index + 1} of ${total}?\n\n`
+            `Remove step ${position + 1} of ${total}?\n\n`
             + 'Later steps may depend on what this one did. Nothing is changed on the phone — '
-            + 'run Replay afterwards to check the flow still works.');
+            + 'run Replay afterwards to check the flow still works. Undo is available if this '
+            + 'turns out to be wrong.');
         if (!ok) return;
     }
-    const resp = await api('/api/flow/step/' + index, 'DELETE');
-    const current = await api('/api/flow/current');
-    renderSteps(current);
-    applyPreview(resp.preview);
+    const resp = await api('/api/flow/step/' + stepId, 'DELETE');
+    await reloadFlow(resp.preview);
 }
 
+// --- Bulk actions on a selection ---------------------------------------------------------
+
+const selectionCount = el('selectionCount');
+const groupSelectedBtn = el('groupSelectedBtn');
+const copySelectedBtn = el('copySelectedBtn');
+const pasteSelectedBtn = el('pasteSelectedBtn');
+const muteSelectedBtn = el('muteSelectedBtn');
+const deleteSelectedBtn = el('deleteSelectedBtn');
+const clearSelectionBtn = el('clearSelectionBtn');
+const historyUndoBtn = el('historyUndoBtn');
+const historyRedoBtn = el('historyRedoBtn');
+const insertCursorNote = el('insertCursorNote');
+
+clearSelectionBtn.addEventListener('click', () => {
+    state.selection = [];
+    renderSteps(state.steps);
+});
+
+copySelectedBtn.addEventListener('click', () => {
+    state.clipboard = selectedInOrder();
+    showWarning(`${state.clipboard.length} step(s) copied. Click a "+" between two steps, or Paste, to put them in.`);
+    syncEditingUi();
+});
+
+pasteSelectedBtn.addEventListener('click', guarded(async () => {
+    if (!state.clipboard.length) return;
+    const resp = await api('/api/flow/steps/copy', 'POST',
+        { stepIds: state.clipboard, beforeStepId: state.insertBeforeStepId || null });
+    clearWarning();
+    await reloadFlow(resp.preview);
+}));
+
+muteSelectedBtn.addEventListener('click', guarded(async () => {
+    const ids = selectedInOrder();
+    // Whatever the first selected step is, the whole selection follows it — a per-step toggle
+    // applied to six steps at once would leave the selection in two different states.
+    const first = state.steps.find(s => s.id === ids[0]);
+    const resp = await api('/api/flow/steps/disabled', 'POST',
+        { stepIds: ids, disabled: !(first && first.disabled) });
+    await reloadFlow(resp.preview);
+}));
+
+deleteSelectedBtn.addEventListener('click', guarded(async () => {
+    const ids = selectedInOrder();
+    const ok = window.confirm(`Remove ${ids.length} step(s)?\n\nUndo is available if this is wrong.`);
+    if (!ok) return;
+    const resp = await api('/api/flow/steps/delete', 'POST', { stepIds: ids });
+    state.selection = [];
+    await reloadFlow(resp.preview);
+}));
+
+historyUndoBtn.addEventListener('click', guarded(async () => {
+    const resp = await api('/api/flow/history/undo', 'POST');
+    await reloadFlow(resp.preview);
+}));
+
+historyRedoBtn.addEventListener('click', guarded(async () => {
+    const resp = await api('/api/flow/history/redo', 'POST');
+    await reloadFlow(resp.preview);
+}));
+
+// Keyboard, because the whole point of this panel is editing and reaching for the mouse for
+// every move is what made editing feel worse than re-recording.
+document.addEventListener('keydown', (ev) => {
+    if (!state.recording) return;
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+    const modal = [...document.querySelectorAll('.modal')].some(m => !m.classList.contains('hidden'));
+    if (typing || modal) return;
+    const mod = ev.metaKey || ev.ctrlKey;
+
+    if (mod && ev.key.toLowerCase() === 'z') {
+        ev.preventDefault();
+        (ev.shiftKey ? historyRedoBtn : historyUndoBtn).click();
+        return;
+    }
+    if (!state.selection.length) return;
+    if (mod && ev.key.toLowerCase() === 'c') { ev.preventDefault(); copySelectedBtn.click(); return; }
+    if (mod && ev.key.toLowerCase() === 'v') { ev.preventDefault(); pasteSelectedBtn.click(); return; }
+    if (ev.key === 'Backspace' || ev.key === 'Delete') { ev.preventDefault(); deleteSelectedBtn.click(); return; }
+    if (ev.key === 'Escape') { clearSelectionBtn.click(); return; }
+    if (ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+        ev.preventDefault();
+        nudgeSelection(ev.key === 'ArrowUp' ? -1 : 1);
+    }
+});
+
 /**
- * @param flow the whole flow, so the step rows can show which try/catch block each step is
- *             in. Passing only the steps would leave the rows unable to say anything about
- *             blocks, and a wrapped step that looks unwrapped is a misleading step list.
+ * Moves the selection one place up or down.
+ *
+ * The keyboard path exists because dragging is a bad fit for the commonest move there is —
+ * "this step belongs one earlier" — and because a drag cannot be done at all without a mouse.
  */
-function renderSteps(flow) {
-    const steps = Array.isArray(flow) ? flow : (flow.steps || []);
-    state.tryBlocks = Array.isArray(flow) ? state.tryBlocks : (flow.tryBlocks || []);
-    stepsList.innerHTML = '';
-    updateStepCount();
-    steps.forEach(step => {
-        addStepToLog(step, stepLabel(step));
-    });
+async function nudgeSelection(direction) {
+    const ids = selectedInOrder();
+    if (!ids.length) return;
+    const positions = ids.map(id => state.steps.findIndex(s => s.id === id));
+    const first = Math.min(...positions);
+    const last = Math.max(...positions);
+    let beforeStepId;
+    if (direction < 0) {
+        if (first === 0) return;
+        beforeStepId = state.steps[first - 1].id;
+    } else {
+        const after = state.steps[last + 1];
+        if (!after) return;
+        const beyond = state.steps[last + 2];
+        beforeStepId = beyond ? beyond.id : null;
+    }
+    const resp = await api('/api/flow/steps/move', 'POST', { stepIds: ids, beforeStepId });
+    await reloadFlow(resp.preview);
 }
+
+// --- Grouping a selection into a named method --------------------------------------------
+
+const methodModal = el('methodModal');
+const methodName = el('methodName');
+const methodNote = el('methodNote');
+const methodPreview = el('methodPreview');
+const methodConfirmBtn = el('methodConfirmBtn');
+const methodCancelBtn = el('methodCancelBtn');
+
+groupSelectedBtn.addEventListener('click', () => {
+    if (!state.selection.length) return;
+    const ids = selectedInOrder();
+    methodName.value = '';
+    methodNote.value = '';
+    methodPreview.textContent = `${ids.length} step(s) will become their own method.`;
+    methodModal.classList.remove('hidden');
+    methodName.focus();
+});
+
+methodName.addEventListener('input', () => {
+    const identifier = methodIdentifier(methodName.value);
+    const ids = selectedInOrder();
+    methodPreview.textContent = methodName.value.trim()
+        ? `public void ${identifier}()  — ${ids.length} step(s)`
+        : `${ids.length} step(s) will become their own method.`;
+});
+
+methodCancelBtn.addEventListener('click', () => methodModal.classList.add('hidden'));
+
+methodConfirmBtn.addEventListener('click', guarded(async () => {
+    if (!methodName.value.trim()) { showError('Name the method'); return; }
+    const resp = await api('/api/flow/method-group', 'POST', {
+        name: methodName.value.trim(),
+        note: methodNote.value.trim() || null,
+        stepIds: selectedInOrder(),
+    });
+    methodModal.classList.add('hidden');
+    state.selection = [];
+    await reloadFlow(resp.preview);
+}));
+
+// --- Dragging steps into a different order -----------------------------------------------
+//
+// Pointer events rather than HTML5 drag-and-drop. The old version turned `draggable` on at
+// mousedown on the grip and off again at mouseup, and mouseup can arrive before drop, which is
+// why a drag sometimes did nothing at all. It also had no way to show where the step would
+// land and no auto-scroll, so moving a step past the visible part of a long flow was not
+// possible. None of that is fixable within drag-and-drop's event model; all of it is
+// straightforward with pointer capture.
+
+let drag = null;
+
+function beginDrag(ev, stepId) {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    // Dragging a step that is part of the selection moves the whole selection; dragging one
+    // outside it moves just that step, and does not silently discard the selection either.
+    const ids = state.selection.includes(stepId) ? selectedInOrder() : [stepId];
+    drag = { ids, ghost: null, target: null, lastY: ev.clientY };
+
+    const ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.textContent = ids.length === 1
+        ? stepLabel(state.steps.find(s => s.id === ids[0]) || {})
+        : `${ids.length} steps`;
+    document.body.appendChild(ghost);
+    drag.ghost = ghost;
+    moveGhost(ev);
+
+    document.addEventListener('pointermove', onDragMove);
+    document.addEventListener('pointerup', onDragEnd, { once: true });
+    document.body.classList.add('dragging-steps');
+}
+
+function moveGhost(ev) {
+    if (!drag || !drag.ghost) return;
+    drag.ghost.style.left = (ev.clientX + 12) + 'px';
+    drag.ghost.style.top = (ev.clientY - 8) + 'px';
+}
+
+function onDragMove(ev) {
+    if (!drag) return;
+    moveGhost(ev);
+    autoScroll(ev);
+
+    // Nearest insert bar by vertical distance — the bars are the drop targets, which is why
+    // the line you see while dragging is the same element you click to aim recording.
+    let best = null;
+    let bestDistance = Infinity;
+    stepsList.querySelectorAll('.insert-bar').forEach(bar => {
+        const box = bar.getBoundingClientRect();
+        const distance = Math.abs((box.top + box.bottom) / 2 - ev.clientY);
+        if (distance < bestDistance) { bestDistance = distance; best = bar; }
+    });
+    stepsList.querySelectorAll('.insert-bar').forEach(bar => bar.classList.remove('drop-here'));
+    if (best) {
+        best.classList.add('drop-here');
+        drag.target = best.dataset.before || null;
+    }
+}
+
+/** A drag that cannot reach past the visible rows cannot move a step in a long flow. */
+function autoScroll(ev) {
+    const box = stepsPane.getBoundingClientRect();
+    const margin = 40;
+    if (ev.clientY < box.top + margin) stepsPane.scrollTop -= 14;
+    else if (ev.clientY > box.bottom - margin) stepsPane.scrollTop += 14;
+}
+
+const onDragEnd = guarded(async () => {
+    document.removeEventListener('pointermove', onDragMove);
+    document.body.classList.remove('dragging-steps');
+    if (!drag) return;
+    const { ids, target, ghost } = drag;
+    if (ghost) ghost.remove();
+    stepsList.querySelectorAll('.insert-bar').forEach(bar => bar.classList.remove('drop-here'));
+    drag = null;
+
+    const resp = await api('/api/flow/steps/move', 'POST', { stepIds: ids, beforeStepId: target });
+    await reloadFlow(resp.preview);
+});
 
 // --- Live preview ---
 
@@ -1415,19 +2185,52 @@ function renderActivePreviewTab() {
     previewCode.value = edited ? state.edits[tab] : generatedFor(tab);
     editedFlag.classList.toggle('hidden', !edited);
     revertPreviewBtn.classList.toggle('hidden', !edited);
+
+    // The bug this exists for: an edited file is pinned to the text that was in the box at the
+    // time, and it is that text which gets written on finish. Every step recorded afterwards
+    // was therefore silently discarded — the step list said one thing and the file on disk
+    // said another. The edit is still honoured; it is no longer honoured in silence.
+    const moved = edited && generatedFor(tab) !== (state.editBase[tab] || '');
+    previewStale.classList.toggle('hidden', !moved);
+    if (moved) {
+        previewStaleText.textContent =
+            'You edited this file, and the generator has moved on since. Your version is what '
+            + 'will be written — the newer steps are not in it.';
+    }
 }
+
+previewKeepMineBtn.addEventListener('click', () => {
+    // Taking the current generated text as the new baseline: the edit stands, and the warning
+    // comes back the next time the generator moves again rather than staying on for ever.
+    state.editBase[state.activePreviewTab] = generatedFor(state.activePreviewTab);
+    renderActivePreviewTab();
+});
+
+previewTakeNewBtn.addEventListener('click', () => {
+    delete state.edits[state.activePreviewTab];
+    delete state.editBase[state.activePreviewTab];
+    renderActivePreviewTab();
+});
 
 // Typing in the panel takes ownership of that file: it stops tracking the generator and is
 // what gets written on finish. Recording can continue — later steps still update the other
 // files, and the generated version is one click away.
 previewCode.addEventListener('input', () => {
-    state.edits[state.activePreviewTab] = previewCode.value;
+    const tab = state.activePreviewTab;
+    // Recorded at the moment the edit starts, so "has the generator moved on since?" has an
+    // answer. Without a baseline the only options were to discard the edit or discard the
+    // steps, and it discarded the steps.
+    if (!Object.prototype.hasOwnProperty.call(state.edits, tab)) {
+        state.editBase[tab] = generatedFor(tab);
+    }
+    state.edits[tab] = previewCode.value;
     editedFlag.classList.remove('hidden');
     revertPreviewBtn.classList.remove('hidden');
 });
 
 revertPreviewBtn.addEventListener('click', () => {
     delete state.edits[state.activePreviewTab];
+    delete state.editBase[state.activePreviewTab];
     renderActivePreviewTab();
 });
 
@@ -1485,9 +2288,22 @@ async function openInspectorFor(target, message) {
 }
 
 /** Opens the inspector aimed at one recorded step, so picking a locator re-points that step. */
-async function retargetStep(index, label) {
-    await openInspectorFor({ type: 'step', index },
-        `Choosing a locator for step ${index + 1} — ${label}`);
+async function retargetStep(stepId, label) {
+    const position = state.steps.findIndex(s => s.id === stepId);
+    await openInspectorFor({ type: 'step', stepId },
+        `Choosing a locator for step ${position + 1} — ${label}`);
+}
+
+/**
+ * Opens the inspector aimed at every step that shares one locator.
+ *
+ * The per-step version fixes one step. A locator used by six steps needed six visits, and
+ * missing one leaves a flow that finds the same element two different ways — which passes
+ * until the day one of them stops matching.
+ */
+async function retargetLocator(key, description, uses) {
+    await openInspectorFor({ type: 'locatorKey', key },
+        `Choosing a locator for ${description} — used by ${uses} step(s)`);
 }
 
 function clearInspectorTarget() {
@@ -1728,14 +2544,22 @@ async function applyLocator(candidate) {
     const target = inspect.target;
 
     if (target && target.type === 'step') {
-        const resp = await api(`/api/flow/step/${target.index}/locator`, 'POST', chosen);
-        const current = await api('/api/flow/current');
-        renderSteps(current);
-        applyPreview(resp.preview);
+        const resp = await api(`/api/flow/step/${target.stepId}/locator`, 'POST', chosen);
         clearInspectorTarget();
         showPane('stepsPane');
-        maybeShowReuse(resp.existingLocator);
+        await reloadFlow(resp.preview);
+        maybeShowReuse(resp.existingLocator, target.stepId);
         maybeWarnAboutLocator(resp.locatorWarning);
+        return;
+    }
+
+    if (target && target.type === 'locatorKey') {
+        const resp = await api('/api/flow/flow-locators/repoint', 'POST',
+            { key: target.key, chosen });
+        clearInspectorTarget();
+        showPane('locatorsPane');
+        await reloadFlow(resp.preview);
+        await refreshFlowLocators();
         return;
     }
 
@@ -1829,7 +2653,7 @@ let insertAt = null;
 function openInsertModal(at) {
     if (!state.recording) { showError('Start or resume a recording first'); return; }
     insertAt = at;
-    insertModalTitle.textContent = at >= stepsList.children.length
+    insertModalTitle.textContent = at >= (state.steps || []).length
         ? 'Add a wait at the end'
         : `Insert a wait before step ${at + 1}`;
     insertElementValue.value = '';
@@ -1854,7 +2678,7 @@ insertCancelBtn.addEventListener('click', () => {
     insertModal.classList.add('hidden');
     insertAt = null;
 });
-appendWaitBtn.addEventListener('click', () => openInsertModal(stepsList.children.length));
+appendWaitBtn.addEventListener('click', () => openInsertModal((state.steps || []).length));
 
 insertConfirmBtn.addEventListener('click', guarded(async () => {
     const kind = insertKind.value;
@@ -2000,9 +2824,10 @@ function blockFor(step) {
     return (state.tryBlocks || []).find(b => b.id === step.tryGroup) || null;
 }
 
-function openTryModal(index) {
+function openTryModal(stepId) {
     if (!state.recording) { showError('Start or resume a recording first'); return; }
-    const total = stepsList.children.length;
+    const index = state.steps.findIndex(s => s.id === stepId);
+    const total = state.steps.length;
     tryModalTitle.textContent = `Wrap step ${index + 1} in try/catch`;
     tryFrom.value = String(index + 1);
     tryTo.value = String(index + 1);
@@ -2023,7 +2848,7 @@ tryOnFailure.addEventListener('change', syncTryFields);
 tryConfirmBtn.addEventListener('click', guarded(async () => {
     const from = parseInt(tryFrom.value, 10) - 1;
     const to = parseInt(tryTo.value, 10) - 1;
-    if (isNaN(from) || isNaN(to) || from < 0 || to < from || to >= stepsList.children.length) {
+    if (isNaN(from) || isNaN(to) || from < 0 || to < from || to >= state.steps.length) {
         showError('Pick a range inside the flow, with "from" no later than "to"');
         return;
     }
@@ -2040,9 +2865,7 @@ tryConfirmBtn.addEventListener('click', guarded(async () => {
     }
     const resp = await api('/api/flow/try-block', 'POST', payload);
     tryModal.classList.add('hidden');
-    const current = await api('/api/flow/current');
-    renderSteps(current);
-    applyPreview(resp.preview);
+    await reloadFlow(resp.preview);
 }));
 
 // --- Verify for real -------------------------------------------------------
@@ -2134,63 +2957,664 @@ function renderVerifyStatus(status) {
     if (!running) stopVerifyPolling();
 }
 
-// --- Dragging steps into a different order ---------------------------------
+// --- Gestures on the mirror ---------------------------------------------------------------
 //
-// Recording can only append, and the order you happen to explore a screen in is not always
-// the order the test should run in. Reordering is an edit like any other: nothing happens on
-// the device, and whether the flow still works in the new order is Replay's question.
+// The mirror used to understand one thing: a click. Everything else was a button — Scrolled
+// down, Scrolled up — which meant a screen needing a flick, a half-swipe or a drag could not
+// be walked through at all, and the recording stopped at the point where the app wanted a
+// finger. Dragging on the mirror now performs the gesture on the device as drawn, and records
+// the repo helper that actually does that gesture.
+//
+// The gesture is sent only on release, with the real timings: how long the finger was held
+// before moving is the difference between a drag and a long-press-and-drag, and apps care.
 
-let dragFrom = null;
+const gesture = { from: null, startedAt: null, movedAt: null, suppressNextClick: false, pickMode: false };
 
-function attachDragHandlers(li) {
-    li.addEventListener('dragstart', (ev) => {
-        dragFrom = [...stepsList.children].indexOf(li);
-        li.classList.add('dragging');
-        ev.dataTransfer.effectAllowed = 'move';
-        // Firefox will not start a drag without data on the transfer.
-        ev.dataTransfer.setData('text/plain', String(dragFrom));
+screenImg.addEventListener('pointerdown', (ev) => {
+    if (!state.connected || ev.button !== 0) return;
+    const point = toDevicePoint(ev.clientX, ev.clientY);
+    if (!point) return;
+    gesture.from = point;
+    gesture.client = { x: ev.clientX, y: ev.clientY };
+    gesture.startedAt = performance.now();
+    gesture.movedAt = null;
+});
+
+screenImg.addEventListener('pointermove', (ev) => {
+    if (!gesture.from) return;
+    // First real movement marks the end of the hold, so a deliberate press-and-hold followed
+    // by a drag is sent as exactly that rather than as a fast swipe.
+    const far = Math.abs(ev.clientX - gesture.client.x) > 6 || Math.abs(ev.clientY - gesture.client.y) > 6;
+    if (far && !gesture.movedAt) gesture.movedAt = performance.now();
+});
+
+screenImg.addEventListener('pointerup', guarded(async (ev) => {
+    const from = gesture.from;
+    gesture.from = null;
+    if (!from || !state.connected) return;
+
+    const to = toDevicePoint(ev.clientX, ev.clientY);
+    // Released in the letterbox: no end point worth sending. Treated as a cancelled gesture
+    // rather than guessing where the finger meant to go.
+    if (!to) return;
+
+    const travelled = Math.abs(to.x - from.x) > 30 || Math.abs(to.y - from.y) > 30;
+    if (!travelled) return;   // a tap; the click handler deals with it
+
+    gesture.suppressNextClick = true;
+    const now = performance.now();
+    const holdMs = Math.round((gesture.movedAt || now) - gesture.startedAt);
+    const moveMs = Math.max(Math.round(now - (gesture.movedAt || gesture.startedAt)), 50);
+
+    // While picking an element for "scroll until this is visible", scrolling is how you get to
+    // the element — it is navigation, not a step of the flow.
+    if (gesture.pickMode || inspectorIsOpen()) {
+        await api('/api/flow/device/swipe', 'POST',
+            { startX: from.x, startY: from.y, endX: to.x, endY: to.y, holdMs, moveMs });
+        if (inspectorIsOpen()) await captureTree();
+        return;
+    }
+
+    if (!state.recording) {
+        showError('Start or resume a recording before moving the app — otherwise the step is lost');
+        return;
+    }
+
+    const horizontal = Math.abs(to.x - from.x) > Math.abs(to.y - from.y);
+    let label = null;
+    if (horizontal) {
+        label = window.prompt('What are you dragging? (becomes the element’s field name)');
+        if (!label) return;
+    }
+
+    const resp = await api('/api/flow/step/gesture', 'POST', {
+        startX: from.x, startY: from.y, endX: to.x, endY: to.y, holdMs, moveMs, actionLabel: label,
     });
+    await appendStep(resp.step);
+    applyPreview(resp.preview);
+    maybeShowSuggestion(resp.suggestedExistingMethod);
+    maybeWarnAboutLocator(resp.locatorWarning);
+}));
 
-    li.addEventListener('dragend', () => {
-        li.draggable = false;
-        li.classList.remove('dragging');
-        clearDropMarkers();
-        dragFrom = null;
-    });
+// A pointer that leaves the mirror mid-drag would otherwise leave a stale start point, and the
+// next release anywhere would be read as the end of a gesture nobody is still making.
+screenImg.addEventListener('pointercancel', () => { gesture.from = null; });
 
-    li.addEventListener('dragover', (ev) => {
-        if (dragFrom === null) return;
-        ev.preventDefault();
-        ev.dataTransfer.dropEffect = 'move';
-        clearDropMarkers();
-        li.classList.add(isAboveMiddle(ev, li) ? 'drop-above' : 'drop-below');
-    });
+// --- The flow's locators, in one place ----------------------------------------------------
 
-    li.addEventListener('drop', guarded(async (ev) => {
-        ev.preventDefault();
-        if (dragFrom === null) return;
-        const over = [...stepsList.children].indexOf(li);
-        // Dropping on the top half means "before this row", on the bottom half "after it".
-        // Removing the dragged step first shifts everything below it up by one, which is why
-        // a downward move lands one short without this correction.
-        let to = isAboveMiddle(ev, li) ? over : over + 1;
-        if (dragFrom < to) to -= 1;
-        clearDropMarkers();
-        if (to === dragFrom) return;
+const locatorsPane = el('locatorsPane');
+const flowLocatorList = el('flowLocatorList');
+const flowLocatorEmpty = el('flowLocatorEmpty');
+const flowLocatorCount = el('flowLocatorCount');
+const flowLocatorRefreshBtn = el('flowLocatorRefreshBtn');
+const flowLocatorCheckBtn = el('flowLocatorCheckBtn');
 
-        const resp = await api(`/api/flow/step/${dragFrom}/move`, 'POST', { to });
-        dragFrom = null;
-        const current = await api('/api/flow/current');
-        renderSteps(current);
-        applyPreview(resp.preview);
+flowLocatorRefreshBtn.addEventListener('click', guarded(refreshFlowLocators));
+
+async function refreshFlowLocators() {
+    if (!state.recording) {
+        flowLocatorList.innerHTML = '';
+        flowLocatorEmpty.textContent = 'Start or resume a recording to see its locators.';
+        flowLocatorEmpty.classList.remove('hidden');
+        flowLocatorCount.textContent = '0';
+        return;
+    }
+    const entries = await api('/api/flow/flow-locators');
+    flowLocatorList.innerHTML = '';
+    flowLocatorCount.textContent = String(entries.length);
+    flowLocatorEmpty.classList.toggle('hidden', entries.length > 0);
+    flowLocatorEmpty.textContent = 'No locators yet.';
+    entries.forEach(entry => flowLocatorList.appendChild(flowLocatorRow(entry)));
+}
+
+function flowLocatorRow(entry) {
+    const row = document.createElement('div');
+    row.className = 'locator-row';
+    if (entry.source === 'repo') row.classList.add('locator-reused');
+
+    const head = document.createElement('div');
+    head.className = 'locator-head';
+
+    const name = document.createElement('span');
+    name.className = 'locator-name';
+    name.textContent = entry.description || '(unnamed)';
+    head.appendChild(name);
+
+    const uses = document.createElement('span');
+    uses.className = 'locator-uses';
+    uses.textContent = entry.stepIds.length === 1 ? '1 step' : `${entry.stepIds.length} steps`;
+    uses.title = (entry.labels || []).join(', ');
+    head.appendChild(uses);
+
+    if (entry.source === 'repo') {
+        const badge = document.createElement('span');
+        badge.className = 'tree-badge';
+        badge.textContent = 'from the repo';
+        badge.title = 'Declared in the automation repo already — this flow calls through to it.';
+        head.appendChild(badge);
+    } else if (entry.matchCount > 1) {
+        const badge = document.createElement('span');
+        badge.className = 'tree-badge badge-risk';
+        badge.textContent = `matches ${entry.matchCount}`;
+        badge.title = 'More than one element on the screen matches, so a tap can land on the wrong one.';
+        head.appendChild(badge);
+    }
+    row.appendChild(head);
+
+    if (entry.source !== 'repo') {
+        const value = document.createElement('code');
+        value.className = 'locator-value';
+        value.textContent = `${entry.strategy}: ${unescapeJavaLiteral(entry.value)}`;
+        row.appendChild(value);
+    }
+
+    const tools = document.createElement('div');
+    tools.className = 'locator-tools';
+
+    const repoint = document.createElement('button');
+    repoint.className = 'step-tool';
+    repoint.textContent = entry.stepIds.length > 1 ? `re-point all ${entry.stepIds.length}` : 're-point';
+    repoint.title = 'Pick a different locator in the Inspector — applied to every step that uses this one';
+    repoint.addEventListener('click', guarded(async () => {
+        await retargetLocator(entry.key, entry.description || 'this element', entry.stepIds.length);
     }));
+    tools.appendChild(repoint);
+
+    const select = document.createElement('button');
+    select.className = 'step-tool';
+    select.textContent = 'show steps';
+    select.addEventListener('click', () => {
+        state.selection = entry.stepIds.slice();
+        showPane('stepsPane');
+        renderSteps(state.steps);
+    });
+    tools.appendChild(select);
+
+    const result = document.createElement('span');
+    result.className = 'locator-check';
+    tools.appendChild(result);
+    row.dataset.key = entry.key;
+    row._result = result;
+    row.appendChild(tools);
+    return row;
 }
 
-function isAboveMiddle(ev, li) {
-    const box = li.getBoundingClientRect();
-    return ev.clientY < box.top + box.height / 2;
+/**
+ * Resolves every locator in the flow against the phone as it is right now.
+ *
+ * Worth doing in one pass rather than per step: the failure this catches is a locator that
+ * found its element when it was recorded and does not any more, and finding that out one step
+ * at a time is how a flow reaches CI with one of them broken.
+ */
+flowLocatorCheckBtn.addEventListener('click', guarded(async () => {
+    if (!state.connected) { showError('Connect the device first'); return; }
+    const rows = [...flowLocatorList.children];
+    if (!rows.length) { showError('Nothing to check yet'); return; }
+    let unresolved = 0;
+    for (const row of rows) {
+        const key = row.dataset.key;
+        if (!key || !key.startsWith('flow:')) {
+            row._result.textContent = 'from the repo — not checked here';
+            continue;
+        }
+        const divider = key.indexOf('|');
+        const strategy = key.slice('flow:'.length, divider);
+        const value = key.slice(divider + 1);
+        row._result.textContent = 'checking…';
+        try {
+            const bench = await api('/api/flow/inspect/test-locator', 'POST',
+                { strategy, value, elementClass: null, matchCount: 0 });
+            const count = bench.matchCount;
+            row._result.textContent = count === 1 ? '1 match ✓' : `${count} matches`;
+            row._result.className = 'locator-check ' + (count === 1 ? 'check-ok' : 'check-bad');
+            if (count !== 1) unresolved++;
+        } catch (e) {
+            row._result.textContent = 'could not check';
+            row._result.className = 'locator-check check-bad';
+            unresolved++;
+        }
+    }
+    if (unresolved) {
+        showWarning(`${unresolved} locator(s) do not resolve to exactly one element on the screen `
+            + 'in front of the phone right now. That is expected for locators on other screens — '
+            + 'but on this screen it means the step would not work.');
+    } else {
+        clearWarning();
+    }
+}));
+
+// --- Picking the output folder in Finder --------------------------------------------------
+
+const outputBrowseBtn = el('outputBrowseBtn');
+const outputRecent = el('outputRecent');
+
+outputBrowseBtn.addEventListener('click', guarded(async () => {
+    const resp = await api('/api/flow/output/browse', 'POST',
+        { area: targetAreaSelect.value || null });
+    // Cancelling a dialog is an answer, not a failure.
+    if (resp.cancelled) return;
+    outputModal.classList.add('hidden');
+    setOutputPathText(resp.repoPath);
+    renderDestinations(resp.destinations);
+    if (resp.warning) showWarning(resp.warning); else clearWarning();
+    await refreshLocatorIndexStatus();
+}));
+
+/** The last few checkouts, because switching between two or three of them is the normal case. */
+async function renderRecentOutputPaths() {
+    outputRecent.innerHTML = '';
+    let recent = [];
+    try {
+        recent = await api('/api/flow/output/recent');
+    } catch (e) {
+        return;
+    }
+    if (recent.length < 2) return;
+    const label = document.createElement('span');
+    label.className = 'output-recent-label';
+    label.textContent = 'Recent';
+    outputRecent.appendChild(label);
+    recent.forEach(path => {
+        const button = document.createElement('button');
+        button.className = 'link-btn';
+        button.textContent = path.split('/').slice(-2).join('/');
+        button.title = path;
+        button.addEventListener('click', () => { outputPathInput.value = path; });
+        outputRecent.appendChild(button);
+    });
 }
 
-function clearDropMarkers() {
-    [...stepsList.children].forEach(row => row.classList.remove('drop-above', 'drop-below'));
+// --- Is the server the same build as this page? -------------------------------------------
+//
+// Specific to how this tool runs: `mvn spring-boot:run` serves these files straight from
+// target/classes, while the JVM keeps the Java classes it started with. Rebuild without
+// restarting and the dashboard is new while the server is old — the page sends a step id to
+// an endpoint that still wants a number, and what the user sees is "Failed to convert value
+// of type 'java.lang.String' to required type 'int'". That message is true and useless. This
+// turns it into the sentence that actually helps.
+
+const EXPECTED_API_VERSION = 3;
+const staleServerBanner = el('staleServerBanner');
+
+async function checkServerBuild() {
+    let version = 0;
+    try {
+        const capabilities = await api('/api/flow/capabilities');
+        version = capabilities.apiVersion || 0;
+    } catch (e) {
+        // A 404 here means the endpoint does not exist yet, which is itself the answer.
+        version = 0;
+    }
+    const stale = version < EXPECTED_API_VERSION;
+    staleServerBanner.classList.toggle('hidden', !stale);
+    return !stale;
+}
+
+checkServerBuild();
+
+// --- Loops --------------------------------------------------------------------------------
+
+const loopSelectedBtn = el('loopSelectedBtn');
+const loopModal = el('loopModal');
+const loopDesc = el('loopDesc');
+const loopTimes = el('loopTimes');
+const loopNote = el('loopNote');
+const loopPreview = el('loopPreview');
+const loopConfirmBtn = el('loopConfirmBtn');
+const loopCancelBtn = el('loopCancelBtn');
+
+loopSelectedBtn.addEventListener('click', () => {
+    if (!state.selection.length) return;
+    loopDesc.textContent = `${selectedInOrder().length} step(s) will repeat.`;
+    loopTimes.value = '3';
+    loopNote.value = '';
+    syncLoopPreview();
+    loopModal.classList.remove('hidden');
+    loopTimes.focus();
+});
+
+loopTimes.addEventListener('input', syncLoopPreview);
+
+function syncLoopPreview() {
+    const times = parseInt(loopTimes.value, 10);
+    loopPreview.textContent = times >= 2
+        ? `for (int i = 1; i <= ${times}; i++) { … }`
+        : 'A loop that runs once is not a loop.';
+}
+
+loopCancelBtn.addEventListener('click', () => loopModal.classList.add('hidden'));
+
+loopConfirmBtn.addEventListener('click', guarded(async () => {
+    const times = parseInt(loopTimes.value, 10);
+    if (isNaN(times) || times < 2) { showError('Give it 2 or more'); return; }
+    const resp = await api('/api/flow/loop', 'POST', {
+        stepIds: selectedInOrder(), times, note: loopNote.value.trim() || null,
+    });
+    loopModal.classList.add('hidden');
+    state.selection = [];
+    await reloadFlow(resp.preview);
+}));
+
+// --- Fragments ----------------------------------------------------------------------------
+
+const saveFragmentBtn = el('saveFragmentBtn');
+const fragmentsBtn = el('fragmentsBtn');
+const fragmentSaveModal = el('fragmentSaveModal');
+const fragmentName = el('fragmentName');
+const fragmentNote = el('fragmentNote');
+const fragmentSaveConfirmBtn = el('fragmentSaveConfirmBtn');
+const fragmentSaveCancelBtn = el('fragmentSaveCancelBtn');
+const fragmentsModal = el('fragmentsModal');
+const fragmentsList = el('fragmentsList');
+const fragmentsEmpty = el('fragmentsEmpty');
+const fragmentsCloseBtn = el('fragmentsCloseBtn');
+const fragmentAsMethod = el('fragmentAsMethod');
+
+saveFragmentBtn.addEventListener('click', () => {
+    if (!state.selection.length) return;
+    fragmentName.value = '';
+    fragmentNote.value = '';
+    fragmentSaveModal.classList.remove('hidden');
+    fragmentName.focus();
+});
+
+fragmentSaveCancelBtn.addEventListener('click', () => fragmentSaveModal.classList.add('hidden'));
+
+fragmentSaveConfirmBtn.addEventListener('click', guarded(async () => {
+    if (!fragmentName.value.trim()) { showError('Name the fragment'); return; }
+    const resp = await api('/api/flow/fragments', 'POST', {
+        name: fragmentName.value.trim(),
+        note: fragmentNote.value.trim() || null,
+        stepIds: selectedInOrder(),
+    });
+    fragmentSaveModal.classList.add('hidden');
+    showWarning(`Saved "${resp.name}" (${resp.steps} steps). Press Fragments to drop it into any flow.`);
+}));
+
+fragmentsBtn.addEventListener('click', guarded(async () => {
+    await renderFragments();
+    fragmentsModal.classList.remove('hidden');
+}));
+
+fragmentsCloseBtn.addEventListener('click', () => fragmentsModal.classList.add('hidden'));
+
+async function renderFragments() {
+    const fragments = await api('/api/flow/fragments');
+    fragmentsList.innerHTML = '';
+    fragmentsEmpty.classList.toggle('hidden', fragments.length > 0);
+    fragments.forEach(fragment => {
+        const row = document.createElement('div');
+        row.className = 'locator-row';
+
+        const head = document.createElement('div');
+        head.className = 'locator-head';
+        const name = document.createElement('span');
+        name.className = 'locator-name';
+        name.textContent = fragment.name;
+        head.appendChild(name);
+        const uses = document.createElement('span');
+        uses.className = 'locator-uses';
+        uses.textContent = `${fragment.steps} step(s)` + (fragment.fromFlow ? ` · from ${fragment.fromFlow}` : '');
+        head.appendChild(uses);
+        row.appendChild(head);
+
+        if (fragment.note) {
+            const note = document.createElement('span');
+            note.className = 'locator-uses';
+            note.textContent = fragment.note;
+            row.appendChild(note);
+        }
+
+        const tools = document.createElement('div');
+        tools.className = 'locator-tools';
+        const insert = document.createElement('button');
+        insert.className = 'step-tool';
+        insert.textContent = state.insertBeforeStepId ? 'insert here' : 'insert at the end';
+        insert.addEventListener('click', guarded(async () => {
+            if (!state.recording) { showError('Start or resume a recording first'); return; }
+            const resp = await api(`/api/flow/fragments/${fragment.id}/insert`, 'POST', {
+                beforeStepId: state.insertBeforeStepId || null,
+                asMethod: fragmentAsMethod.checked,
+            });
+            fragmentsModal.classList.add('hidden');
+            await reloadFlow(resp.preview);
+        }));
+        tools.appendChild(insert);
+
+        const remove = document.createElement('button');
+        remove.className = 'step-tool';
+        remove.textContent = 'forget';
+        remove.addEventListener('click', guarded(async () => {
+            if (!window.confirm(`Forget the fragment "${fragment.name}"?`)) return;
+            await api(`/api/flow/fragments/${fragment.id}`, 'DELETE');
+            await renderFragments();
+        }));
+        tools.appendChild(remove);
+        row.appendChild(tools);
+        fragmentsList.appendChild(row);
+    });
+}
+
+// --- Per-step assertions --------------------------------------------------------------------
+
+const assertModal = el('assertModal');
+const assertDesc = el('assertDesc');
+const assertKind = el('assertKind');
+const assertExpected = el('assertExpected');
+const assertMessage = el('assertMessage');
+const assertConfirmBtn = el('assertConfirmBtn');
+const assertRemoveBtn = el('assertRemoveBtn');
+const assertCancelBtn = el('assertCancelBtn');
+
+let assertingStepId = null;
+
+function openAssertModal(step) {
+    assertingStepId = step.id;
+    assertDesc.textContent = `After "${stepLabel(step)}", check that the element…`;
+    const existing = step.assertion;
+    assertKind.value = existing ? existing.kind : 'VISIBLE';
+    assertExpected.value = existing && existing.expected ? existing.expected : '';
+    assertMessage.value = existing && existing.message ? existing.message : '';
+    assertRemoveBtn.classList.toggle('hidden', !existing);
+    syncAssertFields();
+    assertModal.classList.remove('hidden');
+}
+
+function syncAssertFields() {
+    const needsText = assertKind.value === 'TEXT_EQUALS' || assertKind.value === 'TEXT_CONTAINS';
+    assertExpected.classList.toggle('hidden', !needsText);
+}
+
+assertKind.addEventListener('change', syncAssertFields);
+assertCancelBtn.addEventListener('click', () => assertModal.classList.add('hidden'));
+
+assertConfirmBtn.addEventListener('click', guarded(async () => {
+    const resp = await api(`/api/flow/step/${assertingStepId}/assertion`, 'POST', {
+        kind: assertKind.value,
+        expected: assertExpected.value.trim() || null,
+        message: assertMessage.value.trim() || null,
+    });
+    assertModal.classList.add('hidden');
+    await reloadFlow(resp.preview);
+}));
+
+assertRemoveBtn.addEventListener('click', guarded(async () => {
+    const resp = await api(`/api/flow/step/${assertingStepId}/assertion`, 'POST', {});
+    assertModal.classList.add('hidden');
+    await reloadFlow(resp.preview);
+}));
+
+// --- Data-driven flows ----------------------------------------------------------------------
+
+const dataRowsBtn = el('dataRowsBtn');
+const dataModal = el('dataModal');
+const dataDesc = el('dataDesc');
+const dataGrid = el('dataGrid');
+const dataAddRowBtn = el('dataAddRowBtn');
+const dataSaveBtn = el('dataSaveBtn');
+const dataCancelBtn = el('dataCancelBtn');
+
+let dataParameters = [];
+let dataRows = [];
+
+dataRowsBtn.addEventListener('click', guarded(async () => {
+    if (!state.recording) { showError('Start or resume a recording first'); return; }
+    const info = await api('/api/flow/data-rows');
+    dataParameters = info.parameters || [];
+    dataRows = (info.rows || []).map(row => Object.assign({}, row));
+    if (!dataParameters.length) {
+        showError('Name a typed value as a parameter first — press "param" on an input step');
+        return;
+    }
+    // Seeded from what was recorded, so the first row is always a row that is known to work.
+    if (!dataRows.length) dataRows.push(recordedValues());
+    dataDesc.textContent = `One run per row, feeding ${dataParameters.join(', ')}.`;
+    renderDataGrid();
+    dataModal.classList.remove('hidden');
+}));
+
+/** The values that were actually typed while recording — the row that is known to pass. */
+function recordedValues() {
+    const row = {};
+    dataParameters.forEach(name => {
+        const step = state.steps.find(s => s.parameterName === name);
+        row[name] = step && step.inputValue ? step.inputValue : '';
+    });
+    return row;
+}
+
+function renderDataGrid() {
+    dataGrid.innerHTML = '';
+    const header = document.createElement('div');
+    header.className = 'data-row data-head';
+    dataParameters.forEach(name => {
+        const cell = document.createElement('span');
+        cell.textContent = name;
+        header.appendChild(cell);
+    });
+    header.appendChild(document.createElement('span'));
+    dataGrid.appendChild(header);
+
+    dataRows.forEach((row, index) => {
+        const line = document.createElement('div');
+        line.className = 'data-row';
+        dataParameters.forEach(name => {
+            const input = document.createElement('input');
+            input.value = row[name] === undefined ? '' : row[name];
+            input.addEventListener('input', () => { row[name] = input.value; });
+            line.appendChild(input);
+        });
+        const remove = document.createElement('button');
+        remove.className = 'step-remove';
+        remove.textContent = '×';
+        remove.title = 'Remove this row';
+        remove.addEventListener('click', () => {
+            dataRows.splice(index, 1);
+            renderDataGrid();
+        });
+        line.appendChild(remove);
+        dataGrid.appendChild(line);
+    });
+}
+
+dataAddRowBtn.addEventListener('click', () => {
+    const row = {};
+    dataParameters.forEach(name => { row[name] = ''; });
+    dataRows.push(row);
+    renderDataGrid();
+});
+
+dataCancelBtn.addEventListener('click', () => dataModal.classList.add('hidden'));
+
+dataSaveBtn.addEventListener('click', guarded(async () => {
+    const resp = await api('/api/flow/data-rows', 'POST', { rows: dataRows });
+    dataModal.classList.add('hidden');
+    await reloadFlow(resp.preview);
+}));
+
+// --- What finishing would change on disk -----------------------------------------------------
+
+const reviewDiffBtn = el('reviewDiffBtn');
+const diffModal = el('diffModal');
+const diffBody = el('diffBody');
+const diffCloseBtn = el('diffCloseBtn');
+
+diffCloseBtn.addEventListener('click', () => diffModal.classList.add('hidden'));
+
+reviewDiffBtn.addEventListener('click', guarded(async () => {
+    const diffs = await api('/api/flow/diff');
+    diffBody.innerHTML = '';
+    diffs.forEach(file => diffBody.appendChild(diffSection(file)));
+    diffModal.classList.remove('hidden');
+}));
+
+function diffSection(file) {
+    const section = document.createElement('div');
+    section.className = 'diff-file';
+
+    const head = document.createElement('div');
+    head.className = 'diff-file-head';
+    const label = document.createElement('span');
+    label.className = 'locator-name';
+    label.textContent = file.label;
+    head.appendChild(label);
+
+    const summary = document.createElement('span');
+    summary.className = 'locator-uses';
+    summary.textContent = file.newFile ? 'new file'
+        : file.identical ? 'no change'
+        : `+${file.added} / −${file.removed}`;
+    head.appendChild(summary);
+
+    const path = document.createElement('span');
+    path.className = 'locator-uses';
+    path.textContent = file.path;
+    path.title = file.path;
+    head.appendChild(path);
+    section.appendChild(head);
+
+    if (file.identical) return section;
+
+    const pre = document.createElement('pre');
+    pre.className = 'diff-lines';
+    // Unchanged lines far from any change are what makes a diff unreadable in a panel this
+    // size, so they are collapsed to a marker rather than shown in full.
+    const kept = contextWindow(file.lines, 3);
+    kept.forEach(entry => {
+        const line = document.createElement('div');
+        if (entry === null) {
+            line.className = 'diff-gap';
+            line.textContent = '⋯';
+        } else {
+            line.className = 'diff-line diff-' + entry.type.toLowerCase();
+            const marker = entry.type === 'ADDED' ? '+' : entry.type === 'REMOVED' ? '−' : ' ';
+            line.textContent = marker + ' ' + entry.text;
+        }
+        pre.appendChild(line);
+    });
+    section.appendChild(pre);
+    return section;
+}
+
+/** Changed lines plus a few either side; everything else becomes one gap marker. */
+function contextWindow(lines, context) {
+    const keep = new Set();
+    lines.forEach((line, index) => {
+        if (line.type === 'UNCHANGED') return;
+        for (let i = index - context; i <= index + context; i++) {
+            if (i >= 0 && i < lines.length) keep.add(i);
+        }
+    });
+    const out = [];
+    let gap = false;
+    lines.forEach((line, index) => {
+        if (keep.has(index)) {
+            out.push(line);
+            gap = false;
+        } else if (!gap) {
+            out.push(null);
+            gap = true;
+        }
+    });
+    return out;
 }

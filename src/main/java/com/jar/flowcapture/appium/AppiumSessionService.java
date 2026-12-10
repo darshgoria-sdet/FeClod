@@ -64,6 +64,15 @@ public class AppiumSessionService {
             options.setDeviceName(appiumProps.getDeviceName());
         }
 
+        // What the page source contains is decided here, before a single locator is ranked.
+        // Compose reports much of a screen as not-visible-to-accessibility, so with the driver
+        // defaults the tree can be missing most of what is on screen — and the ranker then
+        // picks the best of a bad set without ever knowing the good elements existed.
+        appiumProps.getSettings().forEach((key, value) -> {
+            options.amend("appium:settings[" + key + "]", value);
+            log.info("Appium setting {} = {}", key, value);
+        });
+
         try {
             driver = new AndroidDriver(new URL(appiumProps.getServerUrl()), options);
             log.info("Appium session started against {}", appiumProps.getServerUrl());
@@ -478,6 +487,31 @@ public class AppiumSessionService {
                 "elementId", ((RemoteWebElement) section).getId(),
                 "direction", "down",
                 "percent", 1.0));
+    }
+
+    /**
+     * The gesture somebody just made on the mirror, performed on the device as made.
+     *
+     * Until now the only movements the tool could perform were a tap and the two canned
+     * scrolls behind the Scroll buttons, so a screen that needs a half-swipe, a carousel flick
+     * or a drag was simply not recordable — the recording stopped at the point where the app
+     * needed a finger. Coordinates are device pixels, which is the frame the mirror already
+     * converts clicks into.
+     *
+     * @param holdMs how long the finger stays down before moving — what distinguishes a drag
+     *               from a long-press-and-drag, and the app often cares which it got
+     */
+    public synchronized void swipe(int startX, int startY, int endX, int endY, int holdMs, int moveMs) {
+        PointerInput finger = new PointerInput(PointerInput.Kind.TOUCH, "finger");
+        Sequence gesture = new Sequence(finger, 0);
+        gesture.addAction(finger.createPointerMove(Duration.ZERO, PointerInput.Origin.viewport(), startX, startY));
+        gesture.addAction(finger.createPointerDown(PointerInput.MouseButton.LEFT.asArg()));
+        if (holdMs > 0) gesture.addAction(new Pause(finger, Duration.ofMillis(holdMs)));
+        gesture.addAction(finger.createPointerMove(Duration.ofMillis(Math.max(moveMs, 50)),
+                PointerInput.Origin.viewport(), endX, endY));
+        gesture.addAction(finger.createPointerUp(PointerInput.MouseButton.LEFT.asArg()));
+        log.info("gesture: ({},{}) -> ({},{}) hold={}ms move={}ms", startX, startY, endX, endY, holdMs, moveMs);
+        requireDriver().perform(Collections.singletonList(gesture));
     }
 
     /** Mirrors ActionUtils.holdAndDrag: 800ms hold at the element's centre, then drag to 95% of screen height. */

@@ -9,7 +9,9 @@ import com.jar.flowcapture.execute.UtilityExecutor;
 import com.jar.flowcapture.mirror.ScreenMirrorService;
 import com.jar.flowcapture.replay.FlowReplayService;
 import com.jar.flowcapture.replay.ReplayGate;
+import com.jar.flowcapture.codegen.FileDiffService;
 import com.jar.flowcapture.library.FlowLibraryService;
+import com.jar.flowcapture.library.FragmentLibraryService;
 import com.jar.flowcapture.settings.OutputPathService;
 import com.jar.flowcapture.replay.ReplayReport;
 import com.jar.flowcapture.reuse.LocatorIndexService;
@@ -20,6 +22,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 
 /**
@@ -49,6 +52,9 @@ public class FlowSessionController {
     private final ReplayGate replayGate;
     private final OutputPathService outputPathService;
     private final FlowLibraryService flowLibraryService;
+    private final StepCloner stepCloner;
+    private final FragmentLibraryService fragmentLibraryService;
+    private final FileDiffService fileDiffService;
 
     public FlowSessionController(AppiumSessionService appiumSessionService,
                                   FlowSessionService flowSessionService,
@@ -66,7 +72,10 @@ public class FlowSessionController {
                                   ScreenMirrorService screenMirrorService,
                                   ReplayGate replayGate,
                                   OutputPathService outputPathService,
-                                  FlowLibraryService flowLibraryService) {
+                                  FlowLibraryService flowLibraryService,
+                                  StepCloner stepCloner,
+                                  FragmentLibraryService fragmentLibraryService,
+                                  FileDiffService fileDiffService) {
         this.appiumSessionService = appiumSessionService;
         this.flowSessionService = flowSessionService;
         this.clickResolverService = clickResolverService;
@@ -84,6 +93,9 @@ public class FlowSessionController {
         this.replayGate = replayGate;
         this.outputPathService = outputPathService;
         this.flowLibraryService = flowLibraryService;
+        this.stepCloner = stepCloner;
+        this.fragmentLibraryService = fragmentLibraryService;
+        this.fileDiffService = fileDiffService;
     }
 
     @PostMapping("/device/connect")
@@ -349,6 +361,120 @@ public class FlowSessionController {
         private boolean down;
     }
 
+
+    /**
+     * A gesture made on the mirror: performed on the device exactly as drawn, then recorded as
+     * whichever repo helper actually does that gesture.
+     *
+     * Two separate things used to be missing. The mirror only understood a click, so a screen
+     * that needs a flick, a half-swipe or a drag could not be walked through at all — the
+     * recording stopped where the app wanted a finger. And the only scrolls available were the
+     * two canned ones behind the Scroll buttons, which move a fixed distance that is not
+     * necessarily the distance the screen needs.
+     *
+     * The recorded step is always a call to a method that already exists in the target repo.
+     * The alternative — emitting a raw pointer sequence per gesture — would put a dozen lines
+     * of Selenium plumbing into a page object for every swipe, which is not this repo's style
+     * and is not something anybody would want to maintain.
+     */
+    @PostMapping("/step/gesture")
+    public StepResponse recordGesture(@RequestBody GestureRequest request) {
+        int dx = request.getEndX() - request.getStartX();
+        int dy = request.getEndY() - request.getStartY();
+        boolean vertical = Math.abs(dy) >= Math.abs(dx);
+        // Below this the finger did not really travel; treating it as a swipe would record a
+        // scroll for what was a tap with a shaky hand.
+        boolean moved = Math.abs(dx) > 30 || Math.abs(dy) > 30;
+        if (!moved) {
+            throw new IllegalArgumentException(
+                    "That was barely a movement — tap the element instead, or drag further");
+        }
+
+        // The page source is read BEFORE the gesture, because the element the gesture starts on
+        // is only on screen until the screen moves.
+        String pageSourceBefore = appiumSessionService.capturePageSource();
+
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        RecordedStep step = new RecordedStep();
+        String warning = null;
+
+        if (vertical) {
+            // A finger travelling up pulls the content up, which is scrolling down the page.
+            boolean down = dy < 0;
+            step.setActionType(down ? RecordedStep.ActionType.SCROLL_DOWN : RecordedStep.ActionType.SCROLL_UP);
+            step.setActionLabel(down ? "scroll down" : "scroll up");
+            // Said plainly: the generated call scrolls by the repo helper's own fixed distance,
+            // not by however far this particular drag went. A flow that depends on the exact
+            // distance will behave differently when it runs, and that is worth knowing now
+            // rather than from a failing test.
+            warning = "Recorded as " + (down ? "a scroll down" : "a scroll up")
+                    + ". The generated call uses ActionUtils' own scroll distance, not the length of your drag — "
+                    + "if this screen needs a precise amount, scroll to the element and tap it instead.";
+        } else if (dx > 0) {
+            ReusableMethod method = methodCatalogService
+                    .byKind(ReusableMethod.Kind.DRAG_LEFT_TO_RIGHT.name()).orElse(null);
+            if (method == null) throw new IllegalStateException("No left-to-right drag in the method catalogue");
+            ClickResolverService.ResolvedElement resolved = clickResolverService
+                    .resolve(pageSourceBefore, request.getStartX(), request.getStartY());
+            UtilityArgs args = new UtilityArgs();
+            String paramName = method.getParams().get(0).getName();
+            args.getElements().add(new UtilityArgs.ElementTarget(paramName,
+                    NameUtils.toFieldName(request.getActionLabel() == null ? "dragged element" : request.getActionLabel()),
+                    resolved.candidates(), null));
+            nameElementTargets(flow, method, args);
+            step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
+            step.setActionLabel(method.getHumanDescription());
+            step.setUtilityMethodKind(method.getKind().name());
+            step.setUtilityArgs(args);
+        } else {
+            // dragLeftToRight is the only horizontal drag the repo has, and it always ends at
+            // 90% of the screen width. There is no right-to-left counterpart to call, and
+            // inventing one belongs in the automation repo, not in generated code.
+            throw new IllegalArgumentException(
+                    "The automation repo has no right-to-left drag helper — ActionUtils only has "
+                    + "dragLeftToRight. Drag the other way, or add a helper to ActionUtils first.");
+        }
+
+        appiumSessionService.swipe(request.getStartX(), request.getStartY(),
+                request.getEndX(), request.getEndY(), request.getHoldMs(), request.getMoveMs());
+        step.setScreenshotThumbnailBase64(captureThumbnailSafely());
+
+        ReusableMethod suggestion = methodCatalogService.suggestFor(step);
+        flow.addStep(step);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(step, suggestion, buildPreview(flow), null, warning);
+    }
+
+    /**
+     * Moves the app without recording anything.
+     *
+     * Needed because of what "scroll until this element is visible" actually requires: the
+     * element is below the fold, so to point at it you first have to scroll to it — and that
+     * scrolling is navigation, not a step of the flow. Without this, arriving at the element
+     * cost you a recorded scroll step you then had to go and delete.
+     */
+    @PostMapping("/device/swipe")
+    public Map<String, Object> swipeWithoutRecording(@RequestBody GestureRequest request) {
+        appiumSessionService.swipe(request.getStartX(), request.getStartY(),
+                request.getEndX(), request.getEndY(), request.getHoldMs(), request.getMoveMs());
+        return Map.of("moved", true);
+    }
+
+    @Data
+    public static class GestureRequest {
+        /** Device pixels, the same frame the mirror already converts clicks into. */
+        private int startX;
+        private int startY;
+        private int endX;
+        private int endY;
+        /** Milliseconds the finger was held still before moving — a long-press-then-drag. */
+        private int holdMs;
+        /** How long the movement itself took, so a flick stays a flick. */
+        private int moveMs;
+        /** Only used for a drag, where the element being dragged needs a name. */
+        private String actionLabel;
+    }
+
     /**
      * Explicit quick-action buttons for parameterless utility methods (Back, close
      * keyboard, open/close app, switch WebView context) — these call the real device
@@ -497,10 +623,10 @@ public class FlowSessionController {
      * Nothing runs on the device. Reordering a recorded flow is an edit, and whether the
      * steps still work in the new order is a question only Replay can answer.
      */
-    @PostMapping("/step/{index}/move")
-    public StepResponse moveStep(@PathVariable int index, @RequestBody MoveStepRequest request) {
+    @PostMapping("/step/{ref}/move")
+    public StepResponse moveStep(@PathVariable("ref") String stepRef, @RequestBody MoveStepRequest request) {
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        flow.moveStep(index, request.getTo());
+        flow.moveStep(indexFor(flow, stepRef), request.getTo());
         flowSessionService.persistCurrentState();
         return new StepResponse(flow.getSteps().get(request.getTo()), null, buildPreview(flow));
     }
@@ -694,16 +820,14 @@ public class FlowSessionController {
     }
 
     /** QA accepted the "this locator already exists — reuse it?" prompt for a recorded step. */
-    @PostMapping("/step/{index}/reuse-locator")
-    public StepResponse acceptLocatorReuse(@PathVariable int index, @RequestBody ExistingLocatorRef ref) {
+    @PostMapping("/step/{ref}/reuse-locator")
+    public StepResponse acceptLocatorReuse(@PathVariable("ref") String stepRef,
+                                           @RequestBody ExistingLocatorRef ref) {
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        List<RecordedStep> steps = flow.getSteps();
-        if (index < 0 || index >= steps.size()) {
-            throw new IllegalArgumentException("No step at index " + index);
-        }
-        steps.get(index).setReusedLocator(ref);
+        RecordedStep step = stepFor(flow, stepRef);
+        step.setReusedLocator(ref);
         flowSessionService.persistCurrentState();
-        return new StepResponse(steps.get(index), null, buildPreview(flow));
+        return new StepResponse(step, null, buildPreview(flow));
     }
 
     /**
@@ -732,20 +856,15 @@ public class FlowSessionController {
      * earlier "reuse the repo's declaration" decision is dropped, because it referred to the
      * locator being replaced.
      */
-    @PostMapping("/step/{index}/locator")
-    public StepResponse setStepLocator(@PathVariable int index, @RequestBody CandidateLocator chosen) {
+    @PostMapping("/step/{ref}/locator")
+    public StepResponse setStepLocator(@PathVariable("ref") String stepRef, @RequestBody CandidateLocator chosen) {
         if (chosen == null || chosen.getValue() == null || chosen.getValue().isBlank()) {
             throw new IllegalArgumentException("Pick a locator first");
         }
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        List<RecordedStep> steps = flow.getSteps();
-        if (index < 0 || index >= steps.size()) {
-            throw new IllegalArgumentException("No step at position " + (index + 1)
-                    + " — this flow has " + steps.size() + " step(s)");
-        }
-        RecordedStep step = steps.get(index);
+        RecordedStep step = stepFor(flow, stepRef);
         if (step.getCandidateLocators() == null || step.getCandidateLocators().isEmpty()) {
-            throw new IllegalArgumentException("Step " + (index + 1) + " has no element of its own to re-point");
+            throw new IllegalArgumentException("That step has no element of its own to re-point");
         }
         step.setCandidateLocators(new ArrayList<>(List.of(chosen)));
         step.setReusedLocator(null);
@@ -810,13 +929,14 @@ public class FlowSessionController {
      * leave the remaining ones depending on state that is no longer produced — Replay is what
      * tells you whether it did, so the dashboard points there rather than refusing the delete.
      */
-    @DeleteMapping("/step/{index}")
-    public StepResponse deleteStep(@PathVariable int index) {
+    @DeleteMapping("/step/{ref}")
+    public StepResponse deleteStep(@PathVariable("ref") String stepRef) {
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        RecordedStep removed = flow.removeStep(index);
+        RecordedStep removed = flow.removeStep(indexFor(flow, stepRef));
         // Removing the last step of a try block would otherwise leave the block behind,
         // generating an empty try/catch around nothing.
         flow.pruneEmptyTryBlocks();
+        flow.pruneEmptyMethodGroups();
         flowSessionService.persistCurrentState();
         return new StepResponse(removed, null, buildPreview(flow));
     }
@@ -865,6 +985,29 @@ public class FlowSessionController {
         return outputPath(request.getArea());
     }
 
+    /**
+     * Opens the Mac's folder chooser and, if a folder was picked, makes it the output repo.
+     *
+     * The dialog is the user's own: it is theirs to cancel, which is reported as "nothing
+     * chosen" rather than as an error.
+     */
+    @PostMapping("/output/browse")
+    public Map<String, Object> browseForOutputPath(@RequestBody(required = false) OutputPathRequest request) {
+        java.util.Optional<String> picked = outputPathService.chooseFolderNatively();
+        if (picked.isEmpty()) return Map.of("cancelled", true);
+        outputPathService.setPath(picked.get());
+        locatorIndexService.refresh();
+        Map<String, Object> state = new java.util.LinkedHashMap<>(
+                outputPath(request == null ? null : request.getArea()));
+        state.put("cancelled", false);
+        return state;
+    }
+
+    @GetMapping("/output/recent")
+    public List<String> recentOutputPaths() {
+        return outputPathService.recentPaths();
+    }
+
     @Data
     public static class OutputPathRequest {
         private String repoPath;
@@ -872,13 +1015,11 @@ public class FlowSessionController {
     }
 
     /** QA accepts the "use existing method X?" suggestion shown after a tap/scroll step. */
-    @PostMapping("/step/{index}/accept-reuse")
-    public Map<String, Object> acceptReuseSuggestion(@PathVariable int index, @RequestBody AcceptReuseRequest request) {
-        List<RecordedStep> steps = flowSessionService.requireCurrentFlow().getSteps();
-        if (index < 0 || index >= steps.size()) {
-            throw new IllegalArgumentException("No step at index " + index);
-        }
-        steps.get(index).setMatchedExistingMethod(request.getMethodKind());
+    @PostMapping("/step/{ref}/accept-reuse")
+    public Map<String, Object> acceptReuseSuggestion(@PathVariable("ref") String stepRef,
+                                                     @RequestBody AcceptReuseRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        stepFor(flow, stepRef).setMatchedExistingMethod(request.getMethodKind());
         flowSessionService.persistCurrentState();
         return Map.of("accepted", true);
     }
@@ -886,6 +1027,576 @@ public class FlowSessionController {
     @Data
     public static class AcceptReuseRequest {
         private String methodKind;
+    }
+
+
+    // --- Editing a recorded flow -------------------------------------------------------
+    //
+    // Everything below addresses steps by id rather than by position. Position is the one
+    // property of a step that changes whenever anybody edits anything, and the step list is now
+    // a tree, where a row has no single position to read off the DOM at all.
+
+    /**
+     * A step by id. Numeric refs are still accepted so an older dashboard page left open in a
+     * browser tab keeps working rather than failing with a parse error nobody can interpret.
+     */
+    private RecordedStep stepFor(RecordedFlow flow, String ref) {
+        return flow.getSteps().get(indexFor(flow, ref));
+    }
+
+    private int indexFor(RecordedFlow flow, String ref) {
+        if (ref == null || ref.isBlank()) throw new IllegalArgumentException("Which step?");
+        if (ref.chars().allMatch(Character::isDigit)) {
+            int index = Integer.parseInt(ref);
+            if (index < 0 || index >= flow.getSteps().size()) {
+                throw new IllegalArgumentException("No step at position " + (index + 1)
+                        + " — this flow has " + flow.getSteps().size() + " step(s)");
+            }
+            return index;
+        }
+        return flow.indexOfStep(ref);
+    }
+
+    /**
+     * Pastes copies of a run of steps.
+     *
+     * The copies are new steps that happen to do the same thing — new ids, no thumbnail, no
+     * carried-over verification. What they do keep is the locator work, which is the whole
+     * reason copying beats re-recording the same three taps for the fourth time.
+     */
+    @PostMapping("/steps/copy")
+    public StepResponse copySteps(@RequestBody StepSelectionRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<RecordedStep> originals = flow.stepsByIds(request.getStepIds());
+        if (originals.isEmpty()) throw new IllegalArgumentException("Select the steps to copy first");
+        List<RecordedStep> copies = stepCloner.copies(originals, false);
+        int at = request.getBeforeStepId() == null
+                ? flow.getSteps().size()
+                : indexFor(flow, request.getBeforeStepId());
+        flow.insertSteps(at, copies);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(copies.get(0), null, buildPreview(flow));
+    }
+
+    /** Moves a selection as one unit, keeping the steps' relative order. */
+    @PostMapping("/steps/move")
+    public StepResponse moveSteps(@RequestBody StepSelectionRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        flow.moveSteps(request.getStepIds(), request.getBeforeStepId());
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    /** Deletes a selection in one go, rather than one confirmation dialog per step. */
+    @PostMapping("/steps/delete")
+    public StepResponse deleteSteps(@RequestBody StepSelectionRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<String> ids = flow.stepsByIds(request.getStepIds()).stream().map(RecordedStep::getId).toList();
+        if (ids.isEmpty()) throw new IllegalArgumentException("Select the steps to remove first");
+        ids.forEach(flow::removeStepById);
+        flow.pruneEmptyTryBlocks();
+        flow.pruneEmptyMethodGroups();
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    /**
+     * Mutes or unmutes a selection.
+     *
+     * A muted step stays in the list and keeps its locator; it is simply not part of the
+     * program. This is the non-destructive way to answer "is this step the problem?", which
+     * otherwise costs a delete and a re-record.
+     */
+    @PostMapping("/steps/disabled")
+    public StepResponse setStepsDisabled(@RequestBody StepSelectionRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<RecordedStep> chosen = flow.stepsByIds(request.getStepIds());
+        if (chosen.isEmpty()) throw new IllegalArgumentException("Select the steps first");
+        chosen.forEach(step -> step.setDisabled(Boolean.TRUE.equals(request.getDisabled())));
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @Data
+    public static class StepSelectionRequest {
+        private List<String> stepIds;
+        /** The step the selection should land in front of, or null for the end of the flow. */
+        private String beforeStepId;
+        private Boolean disabled;
+    }
+
+    /**
+     * Renames a step.
+     *
+     * The label is not decoration: it is what NameUtils turns into the locator field name and
+     * the generated variable, so a typo in it used to mean deleting the step and walking the
+     * phone back to re-record it.
+     */
+    @PostMapping("/step/{ref}/label")
+    public StepResponse relabelStep(@PathVariable("ref") String stepRef, @RequestBody LabelRequest request) {
+        if (request.getLabel() == null || request.getLabel().isBlank()) {
+            throw new IllegalArgumentException("Give the step a name — it becomes the element's field name");
+        }
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        RecordedStep step = stepFor(flow, stepRef);
+        step.setActionLabel(request.getLabel().trim());
+        // The field name is derived from the label, so leaving the old one would generate a
+        // locator called one thing and described as another.
+        if (step.getActionType() == RecordedStep.ActionType.TAP
+                || step.getActionType() == RecordedStep.ActionType.INPUT) {
+            step.setElementFieldName(NameUtils.toFieldName(request.getLabel().trim()));
+        }
+        if (step.getActionType() == RecordedStep.ActionType.SCREEN_BOUNDARY) {
+            step.setScreenName(request.getLabel().trim());
+        }
+        flowSessionService.persistCurrentState();
+        return new StepResponse(step, null, buildPreview(flow));
+    }
+
+    /** A note on a step, emitted as a comment above it in the generated code. */
+    @PostMapping("/step/{ref}/note")
+    public StepResponse noteStep(@PathVariable("ref") String stepRef, @RequestBody LabelRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        RecordedStep step = stepFor(flow, stepRef);
+        String note = request.getLabel() == null || request.getLabel().isBlank() ? null : request.getLabel().trim();
+        step.setNote(note);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(step, null, buildPreview(flow));
+    }
+
+    @Data
+    public static class LabelRequest {
+        private String label;
+    }
+
+    /**
+     * Groups a run of steps into its own named method on the generated Page class.
+     *
+     * One recording is rarely one unit of meaning, and a forty-line method cannot be reused a
+     * third at a time — which is how the same navigation ends up re-recorded in four flows and
+     * then drifts. Naming the parts is what makes them callable.
+     */
+    @PostMapping("/method-group")
+    public StepResponse createMethodGroup(@RequestBody MethodGroupRequest request) {
+        if (request.getName() == null || request.getName().isBlank()) {
+            throw new IllegalArgumentException("Name the method — e.g. \"redirect to rewards\"");
+        }
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        MethodGroup group = request.getId() == null ? new MethodGroup()
+                : flow.methodGroup(request.getId()).orElseGet(MethodGroup::new);
+        group.setName(request.getName().trim());
+        group.setNote(request.getNote() == null || request.getNote().isBlank() ? null : request.getNote().trim());
+        flow.assignToMethod(request.getStepIds(), group);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    /** Renames a method without touching which steps are in it. */
+    @PostMapping("/method-group/{id}/rename")
+    public StepResponse renameMethodGroup(@PathVariable String id, @RequestBody MethodGroupRequest request) {
+        if (request.getName() == null || request.getName().isBlank()) {
+            throw new IllegalArgumentException("Name the method");
+        }
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        MethodGroup group = flow.methodGroup(id)
+                .orElseThrow(() -> new IllegalArgumentException("That method is no longer in this flow"));
+        group.setName(request.getName().trim());
+        group.setNote(request.getNote() == null || request.getNote().isBlank() ? null : request.getNote().trim());
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    /** Dissolves a named method. Its steps stay exactly where they are, in the flow's own method. */
+    @DeleteMapping("/method-group/{id}")
+    public StepResponse removeMethodGroup(@PathVariable String id) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        flow.ungroup(id);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @Data
+    public static class MethodGroupRequest {
+        /** Set to re-use an existing group rather than make a new one. */
+        private String id;
+        private String name;
+        private String note;
+        private List<String> stepIds;
+    }
+
+    /**
+     * Where the next recorded action lands.
+     *
+     * Without this, adding a missing step to the middle of a flow meant recording it at the
+     * end and dragging it up through every row in between — enough friction that flows were
+     * being re-recorded from scratch instead of repaired.
+     */
+    @PostMapping("/insert-cursor")
+    public Map<String, Object> setInsertCursor(@RequestBody StepSelectionRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        String before = request.getBeforeStepId();
+        if (before != null && !before.isBlank()) {
+            // Checked now: a cursor pointing at a step that is not there would silently append.
+            indexFor(flow, before);
+            flow.setInsertBeforeStepId(before);
+        } else {
+            flow.setInsertBeforeStepId(null);
+        }
+        flowSessionService.persistCurrentState();
+        return Map.of("insertBeforeStepId", flow.getInsertBeforeStepId() == null ? "" : flow.getInsertBeforeStepId(),
+                "midFlow", flow.isInsertingMidFlow());
+    }
+
+    /** Steps back or forward through this session's editing history. */
+    @PostMapping("/history/{direction}")
+    public StepResponse timeTravel(@PathVariable String direction) {
+        boolean forward = "redo".equalsIgnoreCase(direction);
+        RecordedFlow restored = flowSessionService.timeTravel(forward)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        forward ? "Nothing to redo" : "Nothing left to undo"));
+        return new StepResponse(null, null, buildPreview(restored));
+    }
+
+    @GetMapping("/history")
+    public Map<String, Object> history() {
+        return Map.of("canUndo", flowSessionService.canUndo(), "canRedo", flowSessionService.canRedo());
+    }
+
+    /**
+     * Every distinct locator this flow uses, with the steps that use it.
+     *
+     * The per-step "locator" button fixes one step. A locator used by six steps needed six
+     * visits to the inspector, and missing one left a flow where the same element is found two
+     * different ways — which passes until the day one of them stops matching.
+     */
+    @GetMapping("/flow-locators")
+    public List<Map<String, Object>> flowLocators() {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        Map<String, Map<String, Object>> byKey = new java.util.LinkedHashMap<>();
+        for (RecordedStep step : flow.getSteps()) {
+            String key = locatorKeyOf(step);
+            if (key == null) continue;
+            Map<String, Object> entry = byKey.computeIfAbsent(key, k -> {
+                Map<String, Object> fresh = new java.util.LinkedHashMap<>();
+                fresh.put("key", k);
+                fresh.put("stepIds", new ArrayList<String>());
+                fresh.put("labels", new java.util.LinkedHashSet<String>());
+                if (step.getReusedLocator() != null) {
+                    ExistingLocatorRef reused = step.getReusedLocator();
+                    fresh.put("source", "repo");
+                    fresh.put("description", reused.getLocatorsClassName() + "." + reused.getFieldName());
+                    fresh.put("strategy", "");
+                    fresh.put("value", "");
+                } else {
+                    CandidateLocator chosen = step.getCandidateLocators().get(0);
+                    fresh.put("source", "flow");
+                    fresh.put("description", step.getElementFieldName());
+                    fresh.put("strategy", chosen.getStrategy() == null ? "" : chosen.getStrategy().name());
+                    fresh.put("value", chosen.getValue());
+                    fresh.put("matchCount", chosen.getMatchCount());
+                }
+                return fresh;
+            });
+            @SuppressWarnings("unchecked")
+            List<String> ids = (List<String>) entry.get("stepIds");
+            ids.add(step.getId());
+            @SuppressWarnings("unchecked")
+            Set<String> labels = (Set<String>) entry.get("labels");
+            if (step.getActionLabel() != null) labels.add(step.getActionLabel());
+        }
+        return new ArrayList<>(byKey.values());
+    }
+
+    /**
+     * Re-points every step that shares a locator, in one action.
+     *
+     * Deliberately all-or-nothing per locator: the reason to do this at all is that the same
+     * element should be found the same way everywhere in the flow.
+     */
+    @PostMapping("/flow-locators/repoint")
+    public StepResponse repointLocator(@RequestBody RepointRequest request) {
+        if (request.getChosen() == null || request.getChosen().getValue() == null
+                || request.getChosen().getValue().isBlank()) {
+            throw new IllegalArgumentException("Pick a locator first");
+        }
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        int changed = 0;
+        for (RecordedStep step : flow.getSteps()) {
+            if (!java.util.Objects.equals(request.getKey(), locatorKeyOf(step))) continue;
+            step.setCandidateLocators(new ArrayList<>(List.of(request.getChosen())));
+            step.setReusedLocator(null);
+            step.setVerifiedBeforeWrite(null);
+            changed++;
+        }
+        if (changed == 0) throw new IllegalArgumentException("Nothing in this flow uses that locator any more");
+        flowSessionService.persistCurrentState();
+        log.info("Re-pointed {} step(s) onto {} {}", changed,
+                request.getChosen().getStrategy(), request.getChosen().getValue());
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @Data
+    public static class RepointRequest {
+        private String key;
+        private CandidateLocator chosen;
+    }
+
+    /**
+     * What makes two steps "the same locator".
+     *
+     * A reused repo declaration is identified by the field it points at; a locator of this
+     * flow's own by its strategy and value, not by its field name — two steps that found the
+     * same element under different labels are still one locator, and re-pointing one and not
+     * the other is exactly the inconsistency this is for.
+     */
+    private String locatorKeyOf(RecordedStep step) {
+        if (step.getReusedLocator() != null) {
+            ExistingLocatorRef reused = step.getReusedLocator();
+            return "repo:" + reused.getLocatorsClassName() + "." + reused.getFieldName();
+        }
+        if (step.getCandidateLocators() == null || step.getCandidateLocators().isEmpty()) return null;
+        CandidateLocator chosen = step.getCandidateLocators().get(0);
+        return "flow:" + chosen.getStrategy() + "|" + chosen.getValue();
+    }
+
+
+    /**
+     * What this build of the server can do.
+     *
+     * It exists because of a failure that is specific to how this tool is run: `mvn
+     * spring-boot:run` serves static files straight from target/classes, so rebuilding while
+     * the server is up swaps the dashboard underneath a JVM still holding the old Java
+     * classes. The page then speaks a newer API than the server understands, and what the user
+     * sees is "Failed to convert value of type 'java.lang.String' to required type 'int'" —
+     * a message that says nothing about the actual problem, which is "restart the server".
+     */
+    @GetMapping("/capabilities")
+    public Map<String, Object> capabilities() {
+        return Map.of("apiVersion", API_VERSION);
+    }
+
+    /**
+     * Raised whenever the dashboard starts relying on something this controller did not have
+     * before. The page refuses to run against an older server rather than failing later with
+     * a message about an int.
+     */
+    static final int API_VERSION = 3;
+
+    // --- Fragments: runs of steps that can be dropped into any flow --------------------
+
+    @PostMapping("/fragments")
+    public Map<String, Object> saveFragment(@RequestBody FragmentRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<RecordedStep> chosen = flow.stepsByIds(request.getStepIds());
+        if (chosen.isEmpty()) throw new IllegalArgumentException("Select the steps to save first");
+        // Copies, not the steps themselves: the fragment must not change when the flow it came
+        // from is edited afterwards.
+        var fragment = fragmentLibraryService.save(request.getName(), request.getNote(),
+                flow.getFlowName(), stepCloner.copies(chosen, false));
+        return Map.of("id", fragment.getId(), "name", fragment.getName(), "steps", fragment.stepCount());
+    }
+
+    @GetMapping("/fragments")
+    public List<Map<String, Object>> fragments() {
+        return fragmentLibraryService.all().stream().map(fragment -> {
+            Map<String, Object> summary = new java.util.LinkedHashMap<>();
+            summary.put("id", fragment.getId());
+            summary.put("name", fragment.getName());
+            summary.put("note", fragment.getNote());
+            summary.put("steps", fragment.stepCount());
+            summary.put("fromFlow", fragment.getFromFlow());
+            summary.put("savedAt", fragment.getSavedAt());
+            return summary;
+        }).toList();
+    }
+
+    /**
+     * Drops a fragment into the flow.
+     *
+     * Inserted as a copy rather than a reference. A live reference would mean editing one flow
+     * silently changed another, which is a worse surprise than a copy somebody can see and
+     * change.
+     */
+    @PostMapping("/fragments/{id}/insert")
+    public StepResponse insertFragment(@PathVariable String id, @RequestBody FragmentRequest request) {
+        var fragment = fragmentLibraryService.byId(id)
+                .orElseThrow(() -> new IllegalArgumentException("That fragment is no longer saved"));
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<RecordedStep> copies = stepCloner.copies(fragment.getSteps(), false);
+        int at = request.getBeforeStepId() == null || request.getBeforeStepId().isBlank()
+                ? flow.getSteps().size()
+                : indexFor(flow, request.getBeforeStepId());
+        flow.insertSteps(at, copies);
+        // Inserting a known, named run of steps as its own method is almost always what is
+        // wanted — it is already a unit of meaning, which is why it was saved.
+        if (Boolean.TRUE.equals(request.getAsMethod())) {
+            MethodGroup group = new MethodGroup();
+            group.setName(fragment.getName());
+            group.setNote(fragment.getNote());
+            flow.assignToMethod(copies.stream().map(RecordedStep::getId).toList(), group);
+        }
+        flowSessionService.persistCurrentState();
+        return new StepResponse(copies.isEmpty() ? null : copies.get(0), null, buildPreview(flow));
+    }
+
+    @DeleteMapping("/fragments/{id}")
+    public Map<String, Object> deleteFragment(@PathVariable String id) {
+        fragmentLibraryService.delete(id);
+        return Map.of("deleted", true);
+    }
+
+    @Data
+    public static class FragmentRequest {
+        private String name;
+        private String note;
+        private List<String> stepIds;
+        private String beforeStepId;
+        private Boolean asMethod;
+    }
+
+    // --- Loops -------------------------------------------------------------------------
+
+    /**
+     * Repeats a run of steps.
+     *
+     * What people do without this is paste the same three steps five times, which is five
+     * places to fix when the screen changes — and in practice three of them never get fixed.
+     */
+    @PostMapping("/loop")
+    public StepResponse createLoop(@RequestBody LoopRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        LoopBlock loop = new LoopBlock();
+        loop.setTimes(request.getTimes());
+        loop.setNote(request.getNote() == null || request.getNote().isBlank() ? null : request.getNote().trim());
+        flow.repeat(request.getStepIds(), loop);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @DeleteMapping("/loop/{id}")
+    public StepResponse removeLoop(@PathVariable String id) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        flow.unloop(id);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @Data
+    public static class LoopRequest {
+        private List<String> stepIds;
+        private int times;
+        private String note;
+    }
+
+    // --- Per-step assertions -----------------------------------------------------------
+
+    /**
+     * Sets or clears the check made right after a step.
+     *
+     * The flow-level assertion can only say the flow arrived somewhere. A tap that silently
+     * did nothing still arrives, which is how a test passes having proved nothing.
+     */
+    @PostMapping("/step/{ref}/assertion")
+    public StepResponse setStepAssertion(@PathVariable("ref") String stepRef,
+                                         @RequestBody(required = false) StepAssertion assertion) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        RecordedStep step = stepFor(flow, stepRef);
+        if (assertion == null || assertion.getKind() == null) {
+            step.setAssertion(null);
+        } else {
+            boolean needsText = assertion.getKind() == StepAssertion.Kind.TEXT_EQUALS
+                    || assertion.getKind() == StepAssertion.Kind.TEXT_CONTAINS;
+            if (needsText && (assertion.getExpected() == null || assertion.getExpected().isBlank())) {
+                throw new IllegalArgumentException("Say what the text should be");
+            }
+            if (step.getCandidateLocators() == null && step.getReusedLocator() == null) {
+                throw new IllegalArgumentException(
+                        "This step has no element of its own to check — assertions go on taps and inputs");
+            }
+            step.setAssertion(assertion);
+        }
+        flowSessionService.persistCurrentState();
+        return new StepResponse(step, null, buildPreview(flow));
+    }
+
+    // --- Data-driven flows --------------------------------------------------------------
+
+    /**
+     * Names the value an input step types, so the flow takes it as a parameter.
+     *
+     * One recording then covers three amounts, instead of three recordings differing by a
+     * single literal — which is the shape those three copies always end up drifting from.
+     */
+    @PostMapping("/step/{ref}/parameter")
+    public StepResponse parameteriseStep(@PathVariable("ref") String stepRef, @RequestBody LabelRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        RecordedStep step = stepFor(flow, stepRef);
+        if (step.getActionType() != RecordedStep.ActionType.INPUT) {
+            throw new IllegalArgumentException("Only a typed value can be a parameter");
+        }
+        String name = request.getLabel() == null || request.getLabel().isBlank() ? null : request.getLabel().trim();
+        step.setParameterName(name);
+        flowSessionService.persistCurrentState();
+        return new StepResponse(step, null, buildPreview(flow));
+    }
+
+    /** The rows the generated test runs for, one @DataProvider row each. */
+    @PostMapping("/data-rows")
+    public StepResponse setDataRows(@RequestBody DataRowsRequest request) {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        List<String> parameters = flow.parameterNames();
+        if (parameters.isEmpty() && request.getRows() != null && !request.getRows().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Name a typed value as a parameter first — otherwise there is nothing for the rows to fill in");
+        }
+        flow.setDataRows(request.getRows() == null ? new java.util.ArrayList<>() : request.getRows());
+        flowSessionService.persistCurrentState();
+        return new StepResponse(null, null, buildPreview(flow));
+    }
+
+    @GetMapping("/data-rows")
+    public Map<String, Object> dataRows() {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        return Map.of("parameters", flow.parameterNames(), "rows", flow.getDataRows());
+    }
+
+    @Data
+    public static class DataRowsRequest {
+        private List<java.util.LinkedHashMap<String, String>> rows;
+    }
+
+    // --- What finishing would actually change on disk -----------------------------------
+
+    /**
+     * The diff between what is on disk and what finishing would write.
+     *
+     * The preview says what will be generated; for a file that already exists that is not the
+     * same question. The dangerous case is a page object somebody has since edited by hand,
+     * where what matters is which of their lines this would replace.
+     */
+    @GetMapping("/diff")
+    public List<FileDiffService.FileDiff> diff() {
+        RecordedFlow flow = flowSessionService.requireCurrentFlow();
+        TargetArea area = flow.getTargetArea() != null ? flow.getTargetArea() : TargetArea.GOLD;
+        var locators = locatorsClassGenerator.generate(flow, area.getLocatorsPackage());
+        var page = pageClassGenerator.generate(flow, locators.className(),
+                area.getLocatorsPackage(), area.getPagePackage());
+        var test = testClassGenerator.generate(flow, page.className(),
+                area.getPagePackage(), area.getTestPackage(), page);
+
+        // The paths come from the writer itself, so a diff can never be taken against somewhere
+        // the files are not going. A diff that reads "brand new file" for something about to be
+        // overwritten would be worse than showing no diff at all.
+        return List.of(
+                fileDiffService.diff("Locators",
+                        fileWriterService.locatorsFileFor(area.getLocatorsRelativePath(), locators.className()).toString(),
+                        locators.fileContent()),
+                fileDiffService.diff("Page",
+                        fileWriterService.pageFileFor(area.getPageRelativePath(), page.className()).toString(),
+                        page.fileContent()),
+                fileDiffService.diff("Test",
+                        fileWriterService.testFileFor(area.getTestRelativePath(), test.className()).toString(),
+                        test.fileContent()));
     }
 
     @GetMapping("/current")
@@ -913,7 +1624,7 @@ public class FlowSessionController {
         TargetArea area = flow.getTargetArea() != null ? flow.getTargetArea() : TargetArea.GOLD;
         var locatorsResult = locatorsClassGenerator.generate(flow, area.getLocatorsPackage());
         var pageResult = pageClassGenerator.generate(flow, locatorsResult.className(), area.getLocatorsPackage(), area.getPagePackage());
-        var testResult = testClassGenerator.generate(flow, pageResult.className(), area.getPagePackage(), area.getTestPackage());
+        var testResult = testClassGenerator.generate(flow, pageResult.className(), area.getPagePackage(), area.getTestPackage(), pageResult);
         return new PreviewResponse(locatorsResult.fileContent(), pageResult.fileContent(), testResult.fileContent());
     }
 
@@ -949,7 +1660,7 @@ public class FlowSessionController {
 
         var locatorsResult = locatorsClassGenerator.generate(flow, area.getLocatorsPackage());
         var pageResult = pageClassGenerator.generate(flow, locatorsResult.className(), area.getLocatorsPackage(), area.getPagePackage());
-        var testResult = testClassGenerator.generate(flow, pageResult.className(), area.getPagePackage(), area.getTestPackage());
+        var testResult = testClassGenerator.generate(flow, pageResult.className(), area.getPagePackage(), area.getTestPackage(), pageResult);
 
         // Hand edits replace the generated body but keep the generated class name, because the
         // name decides the filename and the three files reference each other by it. Renaming a

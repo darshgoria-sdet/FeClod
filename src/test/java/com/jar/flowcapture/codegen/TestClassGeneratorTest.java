@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TestClassGeneratorTest {
 
-    private final TestClassGenerator generator = new TestClassGenerator(new AssertionPlanner());
+    private final TestClassGenerator generator = new TestClassGenerator(new AssertionPlanner(), new com.jar.flowcapture.config.FlowCaptureProperties());
 
     private RecordedStep screen(String name) {
         RecordedStep step = new RecordedStep();

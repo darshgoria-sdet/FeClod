@@ -75,6 +75,29 @@ public class FileWriterService {
         return write("src/test/java/" + packageRelativePath, className, content, allowOverwrite, previousContentHash);
     }
 
+    /**
+     * Where a generated class would land, without writing anything.
+     *
+     * Shared with the diff so the two cannot disagree about the destination: a diff taken
+     * against a path the writer does not use is worse than no diff, because it reads as
+     * "brand new file" for something that is about to be overwritten.
+     */
+    public Path targetFileFor(String relativeDir, String className) {
+        return Path.of(properties.getTargetRepoPath()).resolve(relativeDir).resolve(className + ".java");
+    }
+
+    public Path locatorsFileFor(String packageRelativePath, String className) {
+        return targetFileFor("src/main/Java/" + packageRelativePath, className);
+    }
+
+    public Path pageFileFor(String packageRelativePath, String className) {
+        return targetFileFor("src/main/Java/" + packageRelativePath, className);
+    }
+
+    public Path testFileFor(String packageRelativePath, String className) {
+        return targetFileFor("src/test/java/" + packageRelativePath, className);
+    }
+
     /** Fails fast at boot rather than letting a QA engineer lose an entire recording session to a bad path at finish() time. */
     public void validateTargetRepoPathOrThrow() {
         Path repoRoot = Path.of(properties.getTargetRepoPath());

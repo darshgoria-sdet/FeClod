@@ -38,6 +38,22 @@ flow-capture:
     device-name: ""
     # Matches androidPackage in Jar_Frontend_Automation's config.properties.
     android-package: com.aso_centric.jar.staging
+    # Sent as appium:settings[...]. Measured on the Rewards screen, which Compose renders
+    # almost entirely as not-visible-to-accessibility:
+    #   defaults                            58 nodes,   5 texts,  0 content-descs
+    #   + allowInvisibleElements           110 nodes,  13 texts,  0 content-descs
+    #   + enableMultiWindows               140 nodes,  14 texts,  9 content-descs
+    # enableMultiWindows is deliberately OFF: its 9 extra content-descs were the status bar
+    # and notification shade ("Wi-Fi signal full.", "Slack notification:"), not app content.
+    # It adds one text — the clock — and a standing risk that a locator matches system UI.
+    # Keep these in step with DriverFactory's Android branch in the target repo — a locator
+    # recorded against a richer tree than the test run sees passes here and fails there.
+    settings:
+      allowInvisibleElements: true
+      enableMultiWindows: false
+      snapshotMaxDepth: 500
+      waitForIdleTimeout: 100
+      ignoreUnimportantViews: false
 
   screen-stream:
     # Fallback mirror only. Measured on a real device: an Appium screenshot round-trip takes

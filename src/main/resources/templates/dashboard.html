@@ -7,6 +7,14 @@
 </head>
 <body>
 <div class="layout">
+<!-- The studio is run with `mvn spring-boot:run`, which serves this page straight from
+     target/classes while the JVM keeps the Java classes it started with. Rebuilding without
+     restarting therefore pairs a new dashboard with an old server, and what the user sees is
+     a type-conversion error about an int. Said plainly instead. -->
+<div id="staleServerBanner" class="stale-server hidden">
+    The studio server is running an older build than this page &mdash; stop it and start it again
+    (<code>./run.sh</code>). Until then, recording will fail with errors that do not mean what they say.
+</div>
     <header>
         <h1>Flow Capture Studio</h1>
         <div class="device-controls">
@@ -86,11 +94,37 @@
             <div class="tabs">
                 <button class="pane-tab active" data-pane="stepsPane">Steps <span id="stepCount" class="count">0</span></button>
                 <button class="pane-tab" data-pane="actionsPane">Existing methods <span id="actionCount" class="count">0</span></button>
+                <button class="pane-tab" data-pane="locatorsPane">Locators <span id="flowLocatorCount" class="count">0</span></button>
                 <button class="pane-tab" data-pane="inspectorPane">Inspector</button>
             </div>
 
             <section id="stepsPane" class="pane">
-                <ol id="stepsList"></ol>
+                <!-- Editing a recording is now a real job, so it gets a real toolbar. Every
+                     action here works on the selection, which is what makes "these six steps
+                     are a method" expressible at all. -->
+                <div class="steps-toolbar">
+                    <span id="selectionCount" class="sel-count hidden"></span>
+                    <button id="groupSelectedBtn" disabled title="Turn the selected steps into their own named method on the generated Page class">Make method&hellip;</button>
+                    <button id="loopSelectedBtn" disabled title="Repeat the selected steps — instead of pasting them five times">Loop&hellip;</button>
+                    <button id="saveFragmentBtn" disabled title="Save the selected steps so you can drop them into any other flow">Save fragment&hellip;</button>
+                    <button id="fragmentsBtn" title="Insert a saved fragment — log in, go to rewards, return home">Fragments</button>
+                    <button id="dataRowsBtn" title="Run this flow once per row of data">Data&hellip;</button>
+                    <button id="copySelectedBtn" disabled title="Copy the selected steps, keeping their locators">Copy</button>
+                    <button id="pasteSelectedBtn" disabled title="Paste the copied steps at the insertion point">Paste</button>
+                    <button id="muteSelectedBtn" disabled title="Keep the steps but leave them out of the test and out of Replay">Mute</button>
+                    <button id="deleteSelectedBtn" disabled title="Remove the selected steps">Delete</button>
+                    <span class="toolbar-spacer"></span>
+                    <button id="historyUndoBtn" disabled title="Undo the last edit (&#8984;Z)">&#8630;</button>
+                    <button id="historyRedoBtn" disabled title="Redo (&#8984;&#8679;Z)">&#8631;</button>
+                    <button id="clearSelectionBtn" class="link-btn" disabled title="Deselect everything (Esc)">Clear</button>
+                </div>
+                <p class="hint steps-hint">
+                    Click a step to select &middot; <kbd>&#8984;</kbd>click to add &middot;
+                    <kbd>&#8679;</kbd>click for a range &middot; <kbd>&#8997;</kbd><kbd>&uarr;</kbd><kbd>&darr;</kbd> to move &middot;
+                    drag the <span class="grip-sample">&#9776;</span> handle &middot; click a <span class="plus-sample">+</span> to record into that spot
+                </p>
+                <p id="insertCursorNote" class="insert-cursor-note hidden"></p>
+                <div id="stepsList" class="steps-tree"></div>
                 <p id="stepsEmpty" class="empty-note">No steps yet. Start recording, then tap the screen.</p>
 
                 <button id="appendWaitBtn" class="insert-end hidden"
@@ -147,6 +181,23 @@
                 </p>
             </section>
 
+            <!-- Every distinct locator this flow uses, and the steps that use it. The per-step
+                 "locator" button fixes one step; a locator used by six steps needed six visits
+                 to the inspector, and missing one leaves a flow that finds the same element two
+                 different ways. -->
+            <section id="locatorsPane" class="pane hidden">
+                <div class="inspect-toolbar">
+                    <button id="flowLocatorRefreshBtn">Refresh</button>
+                    <button id="flowLocatorCheckBtn" title="Resolve every locator in this flow against the device right now">Check all on device</button>
+                </div>
+                <p class="hint">
+                    Changing a locator here re-points <strong>every</strong> step that uses it, which is
+                    the point: the same element should be found the same way everywhere in the flow.
+                </p>
+                <div id="flowLocatorList" class="locator-list"></div>
+                <p id="flowLocatorEmpty" class="empty-note">No locators yet.</p>
+            </section>
+
             <!-- The element tree, the way Appium Inspector shows it, plus what Inspector does
                  not show: how many elements each candidate locator actually matches on this
                  screen. The ranker picks a default; this is where a human overrules it. -->
@@ -190,12 +241,143 @@
                     <button id="revertPreviewBtn" class="link-btn hidden">Revert to generated</button>
                 </span>
             </div>
+            <!-- An edited file stops tracking the generator, which is right — but it used to
+                 do so silently, so steps recorded afterwards never reached the file that was
+                 actually written. Now it says so, and offers both answers. -->
+            <div id="previewStale" class="preview-stale hidden">
+                <span id="previewStaleText"></span>
+                <button id="previewKeepMineBtn" class="link-btn">Keep mine</button>
+                <button id="previewTakeNewBtn" class="link-btn">Take the new version</button>
+            </div>
             <!-- Editable: generation gets the boilerplate right but cannot know a better field
                  name, a locator QA knows is more stable, or the assertion that belongs here.
                  Whatever is in this box is what gets written, and it still goes through the
                  style check on the way. -->
             <textarea id="previewCode" class="preview-code" spellcheck="false"
                       placeholder="// Start recording to see generated code here."></textarea>
+        </div>
+    </div>
+</div>
+
+
+<!-- Repeat a run of steps. -->
+<div id="loopModal" class="modal hidden">
+    <div class="modal-content">
+        <p class="modal-title">Repeat these steps</p>
+        <p class="modal-desc" id="loopDesc"></p>
+        <input id="loopTimes" type="number" min="2" max="50" value="3" />
+        <input id="loopNote" placeholder="Why it repeats, optional — becomes a comment" />
+        <p class="output-destinations" id="loopPreview"></p>
+        <div class="modal-buttons">
+            <button id="loopConfirmBtn" class="primary">Repeat them</button>
+            <button id="loopCancelBtn">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<!-- Save a run of steps for every other flow. -->
+<div id="fragmentSaveModal" class="modal hidden">
+    <div class="modal-content">
+        <p class="modal-title">Save as a fragment</p>
+        <p class="modal-desc">
+            Logging in, walking to a tab, returning home &mdash; these are in every flow, and today
+            each recording gets its own copy that drifts from the others. A fragment keeps the
+            locators, so inserting it is the same as having recorded it.
+        </p>
+        <input id="fragmentName" placeholder="Name, e.g. go to rewards" />
+        <input id="fragmentNote" placeholder="What it does, optional" />
+        <div class="modal-buttons">
+            <button id="fragmentSaveConfirmBtn" class="primary">Save fragment</button>
+            <button id="fragmentSaveCancelBtn">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<div id="fragmentsModal" class="modal hidden">
+    <div class="modal-content wide">
+        <p class="modal-title">Fragments</p>
+        <p class="modal-desc">
+            Inserted as a copy, at the insertion point. A live reference would mean editing one
+            flow silently changed another.
+        </p>
+        <label class="checkbox-row">
+            <input type="checkbox" id="fragmentAsMethod" checked />
+            <span>Insert as its own named method</span>
+        </label>
+        <div id="fragmentsList" class="locator-list"></div>
+        <p id="fragmentsEmpty" class="empty-note">Nothing saved yet. Select some steps and press &ldquo;Save fragment&rdquo;.</p>
+        <div class="modal-buttons">
+            <button id="fragmentsCloseBtn">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- One recording, every row. -->
+<div id="dataModal" class="modal hidden">
+    <div class="modal-content wide">
+        <p class="modal-title">Run this flow once per row</p>
+        <p class="modal-desc" id="dataDesc"></p>
+        <div id="dataGrid" class="data-grid"></div>
+        <div class="modal-buttons">
+            <button id="dataAddRowBtn">Add a row</button>
+            <button id="dataSaveBtn" class="primary">Save rows</button>
+            <button id="dataCancelBtn">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<!-- The check made right after one step. -->
+<div id="assertModal" class="modal hidden">
+    <div class="modal-content">
+        <p class="modal-title">Check this, here</p>
+        <p class="modal-desc" id="assertDesc"></p>
+        <select id="assertKind">
+            <option value="VISIBLE">is visible</option>
+            <option value="TEXT_EQUALS">text is exactly</option>
+            <option value="TEXT_CONTAINS">text contains</option>
+            <option value="ENABLED">is enabled</option>
+        </select>
+        <input id="assertExpected" class="hidden" placeholder="Expected text" />
+        <input id="assertMessage" placeholder="Failure message, optional" />
+        <div class="modal-buttons">
+            <button id="assertConfirmBtn" class="primary">Add the check</button>
+            <button id="assertRemoveBtn">Remove</button>
+            <button id="assertCancelBtn">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<!-- What finishing would actually change on disk. -->
+<div id="diffModal" class="modal hidden">
+    <div class="modal-content wide">
+        <p class="modal-title">What this would change on disk</p>
+        <p class="modal-desc">
+            The preview shows what will be generated. For a file that already exists, this is the
+            other question: which of the lines there now would be replaced.
+        </p>
+        <div id="diffBody" class="diff-body"></div>
+        <div class="modal-buttons">
+            <button id="diffCloseBtn">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Turns a selection of steps into its own method on the generated Page class. One
+     recording is rarely one unit of meaning, and a forty-line method cannot be reused a third
+     at a time. -->
+<div id="methodModal" class="modal hidden">
+    <div class="modal-content">
+        <p class="modal-title">Make these steps a method</p>
+        <p class="modal-desc">
+            The flow&rsquo;s own method still runs everything in order. This adds a method another
+            test can call on its own, instead of re-recording the same steps.
+        </p>
+        <input id="methodName" placeholder="Method name, e.g. redirection to rewards" />
+        <input id="methodNote" placeholder="Why, optional &mdash; becomes a Javadoc line" />
+        <p id="methodPreview" class="output-destinations"></p>
+        <div class="modal-buttons">
+            <button id="methodConfirmBtn" class="primary">Create method</button>
+            <button id="methodCancelBtn">Cancel</button>
         </div>
     </div>
 </div>
@@ -224,7 +406,14 @@
             <code>src/main/Java/...</code> and <code>src/test/java/...</code> folders, under the
             area picked above.
         </p>
-        <input id="outputPathInput" placeholder="/Users/you/work/Jar_Frontend_Automation" />
+        <div class="output-pick-row">
+            <input id="outputPathInput" placeholder="/Users/you/work/Jar_Frontend_Automation" />
+            <!-- A browser cannot hand back a filesystem path, so typing it was the only option
+                 and a typo was discovered after a recording had been written elsewhere. The
+                 server runs on this machine, so it can ask the Mac for its own folder chooser. -->
+            <button id="outputBrowseBtn" title="Pick the folder in Finder">Browse&hellip;</button>
+        </div>
+        <div id="outputRecent" class="output-recent"></div>
         <p id="outputDestinations" class="output-destinations"></p>
         <div class="modal-buttons">
             <button id="outputSaveBtn" class="primary">Use this repo</button>
@@ -237,6 +426,7 @@
      some flows genuinely cannot replay unattended — payment steps need a human. -->
 <div id="finishModal" class="modal hidden">
     <div class="modal-content">
+        <p class="modal-note"><button id="reviewDiffBtn" class="link-btn">Review what changes on disk&hellip;</button></p>
         <p class="modal-title">Generate this flow</p>
         <p class="modal-desc">
             Every step runs again on the device, and nothing is written unless they all pass.

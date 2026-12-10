@@ -14,17 +14,21 @@ import org.springframework.stereotype.Service;
 public class FlowSessionService {
 
     private final FlowPersistenceService persistenceService;
+    private final FlowHistoryService history;
     private volatile RecordedFlow currentFlow;
 
-    public FlowSessionService(FlowPersistenceService persistenceService) {
+    public FlowSessionService(FlowPersistenceService persistenceService, FlowHistoryService history) {
         this.persistenceService = persistenceService;
+        this.history = history;
         this.currentFlow = persistenceService.loadIfPresent();
+        if (currentFlow != null) history.reset(currentFlow);
     }
 
     public synchronized RecordedFlow startNewFlow(String flowName) {
         currentFlow = new RecordedFlow();
         currentFlow.setFlowName(flowName);
         persistenceService.save(currentFlow);
+        history.reset(currentFlow);
         return currentFlow;
     }
 
@@ -39,7 +43,33 @@ public class FlowSessionService {
     public void persistCurrentState() {
         if (currentFlow != null) {
             persistenceService.save(currentFlow);
+            // One hook for history, here, because this is already the one place every mutation
+            // funnels through. Snapshotting at each call site instead would mean a new editing
+            // operation silently arrives with no undo.
+            history.record(currentFlow);
         }
+    }
+
+    /**
+     * Steps back or forward through this flow's editing history.
+     *
+     * @return the flow as it now stands, or empty when there is nothing in that direction
+     */
+    public synchronized java.util.Optional<RecordedFlow> timeTravel(boolean forward) {
+        java.util.Optional<RecordedFlow> restored = forward ? history.redo() : history.undo();
+        restored.ifPresent(flow -> history.whileRestoring(() -> {
+            currentFlow = flow;
+            persistenceService.save(flow);
+        }));
+        return restored;
+    }
+
+    public boolean canUndo() {
+        return history.canUndo();
+    }
+
+    public boolean canRedo() {
+        return history.canRedo();
     }
 
     public boolean hasActiveFlow() {
@@ -57,6 +87,7 @@ public class FlowSessionService {
         if (flow == null) throw new IllegalArgumentException("No flow to open");
         currentFlow = flow;
         persistenceService.save(flow);
+        history.reset(flow);
         return currentFlow;
     }
 

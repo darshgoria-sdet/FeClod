@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 
 import java.util.List;
+import java.util.UUID;
 
 /**
  * One captured user action during exploration: a tap, a text entry, or an explicit
@@ -15,6 +16,21 @@ import java.util.List;
 public class RecordedStep {
 
     public enum ActionType { TAP, INPUT, SCROLL_DOWN, SCROLL_UP, SCREEN_BOUNDARY, UTILITY_CALL }
+
+    /**
+     * Stable identity for this step, assigned once and never reused.
+     *
+     * Everything that edits a flow — moving, copying, deleting, wrapping, grouping into a
+     * method — used to address steps by their position in the list. Position is the one
+     * property of a step that changes every time anybody edits anything, and a tree-shaped
+     * step list has no single position to read off the DOM at all. TryBlock already learned
+     * this lesson ("indexes move the moment a step is inserted or deleted"); this applies the
+     * same answer to the steps themselves.
+     *
+     * Flows recorded before this field existed deserialize with a fresh id, which is correct:
+     * the id only has to be unique within the flow it is loaded into.
+     */
+    private String id = UUID.randomUUID().toString();
 
     private ActionType actionType;
 
@@ -74,6 +90,51 @@ public class RecordedStep {
      * locator that looked fine when recorded but silently stopped matching.
      */
     private Boolean verifiedBeforeWrite;
+
+    /**
+     * The id of the MethodGroup this step belongs to, or null when it belongs to the flow's
+     * own top-level method.
+     *
+     * This is what turns one 40-step recording into redirectToRewards(), spinTheWheel() and
+     * claimReward() — named methods somebody else's test can call — instead of a single
+     * method nobody can reuse a third of.
+     */
+    private String methodGroup;
+
+    /**
+     * Steps can be muted instead of deleted: kept in the list, skipped by replay and left out
+     * of the generated code.
+     *
+     * Deleting is the destructive way to answer "is this step the problem?", and it loses the
+     * locator work that went into the step. Muting answers the same question and is one click
+     * to undo.
+     */
+    private boolean disabled;
+
+    /** QA's own note on this step. Emitted as a comment above it in the generated code. */
+    private String note;
+
+    /**
+     * The id of the LoopBlock this step repeats inside, or null when it runs once.
+     */
+    private String loopGroup;
+
+    /**
+     * A check made right here, after this step runs.
+     *
+     * The flow-level assertion can only say "we arrived". It cannot say the balance was right
+     * before we navigated away, and a tap that silently did nothing still arrives.
+     */
+    private StepAssertion assertion;
+
+    /**
+     * INPUT only: the name this value is given when the flow is data-driven.
+     *
+     * Set, the generated method takes it as a parameter and the test feeds it from a
+     * @DataProvider, so one recording covers three amounts instead of three recordings
+     * differing by one literal.
+     */
+    private String parameterName;
 
     /**
      * The id of the TryBlock this step belongs to, or null when it stands on its own.

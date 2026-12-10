@@ -4,6 +4,7 @@ import com.jar.flowcapture.appium.AppiumSessionService;
 import com.jar.flowcapture.capture.CandidateLocator;
 import com.jar.flowcapture.capture.ExistingLocatorRef;
 import com.jar.flowcapture.capture.LocatorBy;
+import com.jar.flowcapture.capture.LoopBlock;
 import com.jar.flowcapture.capture.RecordedFlow;
 import com.jar.flowcapture.capture.RecordedStep;
 import com.jar.flowcapture.catalog.MethodCatalogService;
@@ -70,14 +71,29 @@ public class FlowReplayService {
             appium.openApp();
         }
 
+        // Loops are expanded here rather than inside the loop body, so everything below still
+        // sees one flat sequence of steps. A replay that ran a repeated block once would be
+        // checking a flow the generated test does not have.
+        List<Pass> plan = executionPlan(flow);
+
         boolean aborted = false;
-        for (int i = 0; i < steps.size(); i++) {
+        for (Pass pass : plan) {
+            int i = pass.index();
             RecordedStep step = steps.get(i);
             int number = i + 1;
 
             if (aborted) {
                 results.add(new StepResult(number, String.valueOf(step.getActionType()), label(step),
                         StepResult.Status.NOT_REACHED, null, 0, null));
+                continue;
+            }
+
+            // Muted steps are not part of the program. Replaying one would check something the
+            // generated test will not do, which is worse than not checking it: it reports a
+            // pass for code that does not exist.
+            if (step.isDisabled()) {
+                results.add(new StepResult(number, String.valueOf(step.getActionType()), label(step),
+                        StepResult.Status.SKIPPED, "Muted — not in the generated test", 0, null));
                 continue;
             }
 
@@ -100,6 +116,9 @@ public class FlowReplayService {
                         StepResult.Status.FAILED, messageOf(e), 0, null);
             }
             result.setElapsedMs(System.currentTimeMillis() - stepStart);
+            if (pass.of() > 1 && (result.getMessage() == null || result.getMessage().isBlank())) {
+                result.setMessage("pass " + pass.pass() + " of " + pass.of());
+            }
 
             if (result.getStatus() != StepResult.Status.SKIPPED) {
                 result.setScreenshotBase64(screenshotSafely());
@@ -131,6 +150,39 @@ public class FlowReplayService {
                 notReached, tolerated, System.currentTimeMillis() - started);
         log.info("Replay of '{}': {}", flow.getFlowName(), report.getSummary());
         return report;
+    }
+
+    /** One execution of one step: which step, and which time round a loop it is. */
+    record Pass(int index, int pass, int of) {}
+
+    /**
+     * The steps in the order the device will actually perform them, with loops expanded.
+     *
+     * A loop's steps are repeated as a block, not individually — "tap next, swipe" three times
+     * is not "tap next three times, then swipe three times", and that distinction is the whole
+     * reason a loop is a block rather than a per-step count.
+     */
+    List<Pass> executionPlan(RecordedFlow flow) {
+        List<RecordedStep> steps = flow.getSteps();
+        List<Pass> plan = new ArrayList<>();
+        int i = 0;
+        while (i < steps.size()) {
+            String loopId = steps.get(i).getLoopGroup();
+            if (loopId == null) {
+                plan.add(new Pass(i, 1, 1));
+                i++;
+                continue;
+            }
+            int end = i;
+            while (end < steps.size() && loopId.equals(steps.get(end).getLoopGroup())) end++;
+            int times = flow.loop(loopId).map(LoopBlock::getTimes).orElse(1);
+            if (times < 1) times = 1;
+            for (int round = 1; round <= times; round++) {
+                for (int at = i; at < end; at++) plan.add(new Pass(at, round, times));
+            }
+            i = end;
+        }
+        return plan;
     }
 
     /**

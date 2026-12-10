@@ -44,6 +44,67 @@ public class OutputPathService {
     @Data
     public static class StoredSettings {
         private String targetRepoPath;
+        /** Most recent first. Switching between two or three checkouts is the normal case. */
+        private java.util.List<String> recentPaths = new java.util.ArrayList<>();
+    }
+
+    private java.util.List<String> recentPaths = new java.util.ArrayList<>();
+
+    public java.util.List<String> recentPaths() {
+        return java.util.List.copyOf(recentPaths);
+    }
+
+    /**
+     * Opens the Mac's own folder chooser and returns what was picked.
+     *
+     * A browser cannot hand back a filesystem path — webkitdirectory gives relative names
+     * only — so typing the path by hand was the only option, and a typo in it is discovered
+     * after a recording has already been written somewhere else. This tool's server runs on
+     * the same machine as the person using it, which is the one circumstance where asking the
+     * OS for a real folder picker is both possible and correct.
+     *
+     * @return the chosen absolute path, or empty when the dialog was cancelled
+     */
+    public java.util.Optional<String> chooseFolderNatively() {
+        String start = currentPath() == null || currentPath().isBlank()
+                ? System.getProperty("user.home") : currentPath();
+        // POSIX path in, POSIX path out: AppleScript's native form is colon-separated HFS,
+        // which is not a path anything else here can use.
+        String script = "set startFolder to POSIX file \"" + start.replace("\"", "") + "\"\n"
+                + "try\n"
+                + "  set chosen to choose folder with prompt \"Where should generated files go?\""
+                + " default location startFolder\n"
+                + "  return POSIX path of chosen\n"
+                + "on error number -128\n"
+                + "  return \"\"\n"
+                + "end try";
+        try {
+            Process process = new ProcessBuilder("osascript", "-e", script)
+                    .redirectErrorStream(true)
+                    .start();
+            String output = new String(process.getInputStream().readAllBytes()).trim();
+            // A dialog waits on a human. Long enough to decide, short enough that a lost
+            // dialog does not hang the request for ever.
+            if (!process.waitFor(3, java.util.concurrent.TimeUnit.MINUTES)) {
+                process.destroyForcibly();
+                throw new IllegalStateException("The folder chooser did not come back — type the path instead");
+            }
+            if (process.exitValue() != 0) {
+                throw new IllegalStateException("Could not open the folder chooser — type the path instead");
+            }
+            if (output.isBlank()) return java.util.Optional.empty();
+            // AppleScript returns directories with a trailing slash; Path keeps it and then the
+            // saved value differs from the same folder typed by hand.
+            String picked = output.endsWith("/") && output.length() > 1
+                    ? output.substring(0, output.length() - 1) : output;
+            return java.util.Optional.of(picked);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for the folder chooser");
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Could not open the folder chooser ("
+                    + e.getMessage() + ") — type the path instead");
+        }
     }
 
     /**
@@ -56,6 +117,7 @@ public class OutputPathService {
         try {
             if (!Files.isRegularFile(SETTINGS_FILE)) return;
             StoredSettings stored = objectMapper.readValue(SETTINGS_FILE.toFile(), StoredSettings.class);
+            if (stored.getRecentPaths() != null) recentPaths = new java.util.ArrayList<>(stored.getRecentPaths());
             if (stored.getTargetRepoPath() != null && !stored.getTargetRepoPath().isBlank()) {
                 properties.setTargetRepoPath(stored.getTargetRepoPath());
                 log.info("Output repo restored from saved settings: {}", stored.getTargetRepoPath());
@@ -135,8 +197,12 @@ public class OutputPathService {
                 log.warn("Could not create {} — the path will not survive a restart", parent);
                 return;
             }
+            recentPaths.remove(path);
+            recentPaths.add(0, path);
+            while (recentPaths.size() > 6) recentPaths.remove(recentPaths.size() - 1);
             StoredSettings stored = new StoredSettings();
             stored.setTargetRepoPath(path);
+            stored.setRecentPaths(recentPaths);
             objectMapper.writerWithDefaultPrettyPrinter().writeValue(SETTINGS_FILE.toFile(), stored);
         } catch (Exception e) {
             // The path is already applied in memory; failing to persist it is a convenience
