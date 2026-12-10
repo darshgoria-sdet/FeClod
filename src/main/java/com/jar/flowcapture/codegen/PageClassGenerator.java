@@ -356,6 +356,9 @@ public class PageClassGenerator {
                         .append(commentSafe(step.getScreenName() == null ? "(unnamed)" : step.getScreenName()))
                         .append(" ---\n");
 
+                // Nothing to emit: the assertion renderer below is the whole of this step.
+                case CHECK -> { }
+
                 case TAP -> stepOut.append("        waitForClick(")
                         .append(elementRef(step, locatorFieldName, extraImports, reusedLocatorClasses))
                         .append(").click();\n");

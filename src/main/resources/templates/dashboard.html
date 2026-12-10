@@ -108,6 +108,7 @@
                     <button id="loopSelectedBtn" disabled title="Repeat the selected steps — instead of pasting them five times">Loop&hellip;</button>
                     <button id="saveFragmentBtn" disabled title="Save the selected steps so you can drop them into any other flow">Save fragment&hellip;</button>
                     <button id="fragmentsBtn" title="Insert a saved fragment — log in, go to rewards, return home">Fragments</button>
+                    <button id="autopilotBtn" title="Write the test case and let the phone be driven for you">Autopilot&hellip;</button>
                     <button id="dataRowsBtn" title="Run this flow once per row of data">Data&hellip;</button>
                     <button id="copySelectedBtn" disabled title="Copy the selected steps, keeping their locators">Copy</button>
                     <button id="pasteSelectedBtn" disabled title="Paste the copied steps at the insertion point">Paste</button>
@@ -124,7 +125,17 @@
                     drag the <span class="grip-sample">&#9776;</span> handle &middot; click a <span class="plus-sample">+</span> to record into that spot
                 </p>
                 <p id="insertCursorNote" class="insert-cursor-note hidden"></p>
-                <div id="stepsList" class="steps-tree"></div>
+                <div id="autopilotBanner" class="autopilot-banner hidden">
+    <div class="autopilot-head">
+        <span id="autopilotState" class="autopilot-state"></span>
+        <span id="autopilotRunName" class="locator-uses"></span>
+        <button id="autopilotStopBtn" class="step-tool">Stop</button>
+        <button id="autopilotDismissBtn" class="step-tool hidden">Dismiss</button>
+    </div>
+    <div id="autopilotTurns" class="autopilot-turns"></div>
+    <div id="autopilotCases" class="autopilot-cases"></div>
+</div>
+<div id="stepsList" class="steps-tree"></div>
                 <p id="stepsEmpty" class="empty-note">No steps yet. Start recording, then tap the screen.</p>
 
                 <button id="appendWaitBtn" class="insert-end hidden"
@@ -259,6 +270,56 @@
     </div>
 </div>
 
+
+
+<!-- A written test case, driven on the device. -->
+<div id="autopilotModal" class="modal hidden">
+    <div class="modal-content wide">
+        <p class="modal-title">Drive this test case</p>
+        <p class="modal-desc">
+            The phone is driven for you, one action at a time, and every action is recorded as an
+            ordinary step. When it gets one wrong, fix it in the step list exactly as you would
+            fix your own recording.
+        </p>
+        <div class="autopilot-draft">
+            <button id="autopilotDraftBtn" class="step-tool">Draft from a ticket&hellip;</button>
+            <span id="autopilotDraftHint" class="locator-uses">or write the steps yourself</span>
+        </div>
+        <div id="autopilotDraftArea" class="hidden">
+            <textarea id="autopilotTicket" rows="6"
+                      placeholder="Paste a Jira ticket, a PRD section, or just describe the feature."></textarea>
+            <div class="autopilot-draft">
+                <button id="autopilotDraftGo" class="primary">Write test cases</button>
+                <button id="autopilotDraftCancel" class="step-tool">Back</button>
+                <span id="autopilotDraftStatus" class="locator-uses"></span>
+            </div>
+            <div id="autopilotDraftResults" class="autopilot-drafts"></div>
+            <div id="autopilotBatchBar" class="autopilot-draft hidden">
+                <button id="autopilotBatchGo" class="primary">Run all of them</button>
+                <span class="locator-uses">unattended — each case gets its own flow, saved to Past flows</span>
+            </div>
+        </div>
+        <input id="autopilotName" placeholder="Flow name, e.g. RewardsCoinSwipe" />
+        <textarea id="autopilotSteps" rows="7"
+                  placeholder="One step per line, in plain words:&#10;Open the Rewards tab from the home screen&#10;Swipe the coin to collect it&#10;Check that the reward sheet appears"></textarea>
+        <div class="autopilot-settings">
+            <label class="checkbox-row">
+                <span>Give up after</span>
+                <input id="autopilotBudget" type="number" min="5" max="80" value="40" />
+                <span>actions</span>
+            </label>
+            <label class="checkbox-row">
+                <input type="checkbox" id="autopilotStopUnsure" />
+                <span>Stop as soon as it is unsure</span>
+            </label>
+        </div>
+        <p class="modal-note">Starts a new flow and discards whatever is being recorded now.</p>
+        <div class="modal-buttons">
+            <button id="autopilotRunBtn" class="primary">Run it</button>
+            <button id="autopilotCancelBtn">Cancel</button>
+        </div>
+    </div>
+</div>
 
 <!-- Repeat a run of steps. -->
 <div id="loopModal" class="modal hidden">

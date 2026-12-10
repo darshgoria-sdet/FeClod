@@ -255,6 +255,23 @@ public class FlowReplayService {
                 appium.clickResolved(hit);
                 return new StepResult(number, type, label, StepResult.Status.PASSED, null, 0, null);
             }
+            case CHECK -> {
+                // Finding the element is the whole step. Replay deliberately does not evaluate
+                // the assertion itself: replay answers "can these locators still be found",
+                // and the assertion is checked where it will actually run, in the generated
+                // test, against a driver with the repo's own settings.
+                List<By> locators = locatorsFor(step);
+                if (locators.isEmpty()) {
+                    return new StepResult(number, type, label, StepResult.Status.FAILED,
+                            "No executable locator — the only candidate is index-based", 0, null);
+                }
+                By hit = appium.findFirstVisible(locators, STEP_TIMEOUT_SECONDS);
+                if (hit == null) {
+                    return new StepResult(number, type, label, StepResult.Status.FAILED,
+                            notFoundMessage(locators), 0, null);
+                }
+                return new StepResult(number, type, label, StepResult.Status.PASSED, null, 0, null);
+            }
             case INPUT -> {
                 List<By> locators = locatorsFor(step);
                 if (locators.isEmpty()) {

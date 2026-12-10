@@ -15,7 +15,18 @@ import java.util.UUID;
 @Data
 public class RecordedStep {
 
-    public enum ActionType { TAP, INPUT, SCROLL_DOWN, SCROLL_UP, SCREEN_BOUNDARY, UTILITY_CALL }
+    public enum ActionType {
+        TAP, INPUT, SCROLL_DOWN, SCROLL_UP, SCREEN_BOUNDARY, UTILITY_CALL,
+        /**
+         * Look, do not touch: an element checked without being acted on.
+         *
+         * A UI test almost always verifies something other than the thing it just pressed —
+         * you tap a tab and check that a title appeared. Before this existed, such a check
+         * had nowhere to live but the previous step, so it was generated against the
+         * previous step's element and asserted the wrong thing.
+         */
+        CHECK
+    }
 
     /**
      * Stable identity for this step, assigned once and never reused.

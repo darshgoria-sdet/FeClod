@@ -11,7 +11,7 @@ import org.springframework.stereotype.Service;
  * or a paused recording can resume instead of losing the whole session.
  */
 @Service
-public class FlowSessionService {
+public class FlowSessionService implements FlowSession {
 
     private final FlowPersistenceService persistenceService;
     private final FlowHistoryService history;

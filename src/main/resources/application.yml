@@ -68,8 +68,11 @@ flow-capture:
     adb-path: adb
 
   bifrost:
-    enabled: false
+    enabled: true
     base-url: https://bifrost.myjar.app/anthropic
     # Never commit a real key. Set via env var FLOW_CAPTURE_BIFROST_KEY at launch time.
     api-key: ${FLOW_CAPTURE_BIFROST_KEY:}
-    model: claude-sonnet-5
+    # Bifrost routes through Vertex and has no "anthropic" provider, so the id needs the
+    # provider prefix: a bare "claude-sonnet-5" comes back as "could not auto resolve a
+    # provider". GET /v1/models on the gateway lists what this key is allowed to use.
+    model: vertex/claude-sonnet-5-5

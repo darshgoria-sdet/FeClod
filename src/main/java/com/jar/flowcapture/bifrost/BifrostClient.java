@@ -12,20 +12,74 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
 import java.net.URI;
+import java.util.List;
 
 /**
- * Thin client for Jar's internal Bifrost LLM gateway, used ONLY for judgment-call
- * pieces of codegen (method naming, draft assertions, ambiguous-locator tie-breaks)
- * — never for the structural skeleton, which StructuralCodegen produces deterministically.
+ * Thin client for Jar's internal Bifrost LLM gateway.
  *
- * Disabled by default (flow-capture.bifrost.enabled=false in application.yml). The
- * tool is fully usable without this; enabling it is an opt-in quality upgrade, not
- * a hard dependency, in line with keeping generated structure 100% deterministic
- * and only using the model where real judgment is needed.
+ * Two kinds of caller, deliberately sharing one client:
+ *
+ *  - Codegen, for judgment-call pieces only (method naming, draft assertions,
+ *    ambiguous-locator tie-breaks) — never for the structural skeleton, which
+ *    StructuralCodegen produces deterministically. One question, one answer, text only.
+ *
+ *  - The autonomous runner, which has to look at a screenshot, remember what it already
+ *    tried, and answer again. That needs vision, a conversation, and more than a sentence
+ *    of output — hence {@link #ask(String, List, int)} alongside the original one-shot call.
+ *
+ * Disabled by default (flow-capture.bifrost.enabled=false in application.yml). The recording
+ * and codegen paths are fully usable without this; enabling it is an opt-in upgrade, not a
+ * hard dependency, in line with keeping generated structure 100% deterministic and using the
+ * model only where real judgment is needed.
  */
 @Slf4j
 @Service
 public class BifrostClient {
+
+    /** What a one-shot judgment call needs. A naming suggestion is a sentence, not an essay. */
+    public static final int DEFAULT_MAX_TOKENS = 1024;
+
+    /**
+     * Ceiling on what any caller may ask for.
+     *
+     * Not a model limit — a cost one. A runaway agent loop that asks for its maximum on every
+     * turn is the expensive failure mode here, and it is worth making that impossible rather
+     * than noticing it on a bill.
+     */
+    public static final int MAX_ALLOWED_TOKENS = 16_000;
+
+    public enum Role { USER, ASSISTANT }
+
+    /**
+     * One turn of a conversation.
+     *
+     * @param imageBase64 raw base64 PNG, or null. The screenshot is what tells the model which
+     *                    of two identical-looking nodes is actually in front of the user — the
+     *                    hierarchy alone cannot say that.
+     */
+    public record Message(Role role, String text, String imageBase64) {
+
+        public Message {
+            if (role == null) throw new IllegalArgumentException("A message needs a role");
+            if (text == null) text = "";
+        }
+
+        public static Message user(String text) {
+            return new Message(Role.USER, text, null);
+        }
+
+        public static Message userWithScreenshot(String text, String imageBase64) {
+            return new Message(Role.USER, text, imageBase64);
+        }
+
+        public static Message assistant(String text) {
+            return new Message(Role.ASSISTANT, text, null);
+        }
+
+        public boolean hasImage() {
+            return imageBase64 != null && !imageBase64.isBlank();
+        }
+    }
 
     private final FlowCaptureProperties properties;
     private final RestTemplate restTemplate = new RestTemplate();
@@ -35,10 +89,16 @@ public class BifrostClient {
     }
 
     public boolean isEnabled() {
-        return properties.getBifrost().isEnabled() && !properties.getBifrost().getApiKey().isBlank();
+        var bifrost = properties.getBifrost();
+        // Null-safe on the key: the property defaults to an empty string when the env var is
+        // set, but anything constructing these properties outside Spring leaves it null, and
+        // "is the model available" should answer that question rather than throw.
+        return bifrost.isEnabled() && bifrost.getApiKey() != null && !bifrost.getApiKey().isBlank();
     }
 
     /**
+     * One question, one answer, no pictures — the original codegen path.
+     *
      * @param systemContext few-shot reference material: real file contents from the target
      *                      repo (e.g. MonthlySavingsLocators.java + MonthlySavingsPage.java),
      *                      so the model mimics concrete examples rather than a written style rule.
@@ -46,19 +106,25 @@ public class BifrostClient {
      *                   this recorded action sequence" or "draft a soft-assert for this captured screen text"
      */
     public String ask(String systemContext, String userPrompt) {
+        return ask(systemContext, List.of(Message.user(userPrompt)), DEFAULT_MAX_TOKENS);
+    }
+
+    /**
+     * A conversation, optionally with screenshots, for callers that have to decide something
+     * and then decide again knowing how the last decision turned out.
+     *
+     * The conversation is passed whole on every call rather than held on the client: the
+     * runner owns its own history, can trim or summarise it when it grows, and two runners
+     * cannot leak turns into each other.
+     */
+    public String ask(String systemContext, List<Message> conversation, int maxTokens) {
         if (!isEnabled()) {
-            throw new IllegalStateException("Bifrost is disabled — set flow-capture.bifrost.enabled=true and provide an API key to use AI-assisted codegen steps");
+            throw new IllegalStateException("Bifrost is disabled — set flow-capture.bifrost.enabled=true "
+                    + "and provide an API key to use AI-assisted steps");
         }
 
         var bifrost = properties.getBifrost();
-
-        JSONObject body = new JSONObject();
-        body.put("model", bifrost.getModel());
-        body.put("max_tokens", 1024);
-        body.put("system", systemContext);
-        body.put("messages", new JSONArray().put(new JSONObject()
-                .put("role", "user")
-                .put("content", userPrompt)));
+        JSONObject body = buildRequestBody(systemContext, conversation, maxTokens);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -72,11 +138,96 @@ public class BifrostClient {
 
         try {
             ResponseEntity<String> response = restTemplate.exchange(request, String.class);
-            JSONObject json = new JSONObject(response.getBody());
-            return json.getJSONArray("content").getJSONObject(0).getString("text");
+            return firstTextBlock(new JSONObject(response.getBody()));
         } catch (Exception e) {
-            log.warn("Bifrost call failed, falling back to deterministic default: {}", e.getMessage());
+            log.warn("Bifrost call failed: {}", e.getMessage());
             throw new IllegalStateException("Bifrost request failed", e);
         }
+    }
+
+    /**
+     * The request body, built separately from sending it so it can be asserted on without a
+     * network or a key. The shape of this payload is the part that silently goes wrong.
+     */
+    JSONObject buildRequestBody(String systemContext, List<Message> conversation, int maxTokens) {
+        if (conversation == null || conversation.isEmpty()) {
+            throw new IllegalArgumentException("Nothing to ask — the conversation is empty");
+        }
+        if (conversation.get(0).role() != Role.USER) {
+            // The gateway rejects this too, but a 400 from a remote service is a far worse way
+            // to learn that the runner lost track of whose turn it is.
+            throw new IllegalArgumentException("A conversation has to open with a user message");
+        }
+
+        JSONArray messages = new JSONArray();
+        for (Message message : conversation) {
+            messages.put(new JSONObject()
+                    .put("role", message.role() == Role.USER ? "user" : "assistant")
+                    .put("content", contentBlocksFor(message)));
+        }
+
+        JSONObject body = new JSONObject();
+        body.put("model", properties.getBifrost().getModel());
+        body.put("max_tokens", clampTokens(maxTokens));
+        body.put("messages", messages);
+        if (systemContext != null && !systemContext.isBlank()) {
+            body.put("system", systemContext);
+        }
+        return body;
+    }
+
+    /**
+     * The image goes before the text.
+     *
+     * Anthropic's own guidance, and it matters for exactly our case: the question is about the
+     * picture ("which of these elements do I tap"), so the model should have the picture before
+     * it reads the question.
+     */
+    private JSONArray contentBlocksFor(Message message) {
+        JSONArray content = new JSONArray();
+        if (message.hasImage()) {
+            content.put(new JSONObject()
+                    .put("type", "image")
+                    .put("source", new JSONObject()
+                            .put("type", "base64")
+                            .put("media_type", "image/png")
+                            .put("data", stripDataUriPrefix(message.imageBase64()))));
+        }
+        content.put(new JSONObject().put("type", "text").put("text", message.text()));
+        return content;
+    }
+
+    /**
+     * Appium hands back raw base64, but a screenshot that has been through the dashboard
+     * arrives as a data URI. Sending the prefix is a 400 that reads like a model problem.
+     */
+    private String stripDataUriPrefix(String base64) {
+        int comma = base64.indexOf(',');
+        return base64.startsWith("data:") && comma > 0 ? base64.substring(comma + 1) : base64;
+    }
+
+    private int clampTokens(int requested) {
+        if (requested <= 0) return DEFAULT_MAX_TOKENS;
+        return Math.min(requested, MAX_ALLOWED_TOKENS);
+    }
+
+    /**
+     * The first text block of the reply.
+     *
+     * A response can lead with a non-text block, so taking content[0] blindly throws a
+     * JSONException that says nothing about what actually came back.
+     */
+    private String firstTextBlock(JSONObject response) {
+        JSONArray content = response.optJSONArray("content");
+        if (content == null) {
+            throw new IllegalStateException("Bifrost returned no content");
+        }
+        for (int i = 0; i < content.length(); i++) {
+            JSONObject block = content.optJSONObject(i);
+            if (block != null && "text".equals(block.optString("type"))) {
+                return block.optString("text");
+            }
+        }
+        throw new IllegalStateException("Bifrost returned a reply with no text in it");
     }
 }

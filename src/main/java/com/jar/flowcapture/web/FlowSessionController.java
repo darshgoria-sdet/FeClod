@@ -9,6 +9,11 @@ import com.jar.flowcapture.execute.UtilityExecutor;
 import com.jar.flowcapture.mirror.ScreenMirrorService;
 import com.jar.flowcapture.replay.FlowReplayService;
 import com.jar.flowcapture.replay.ReplayGate;
+import com.jar.flowcapture.autonomous.AutonomousRunService;
+import com.jar.flowcapture.autonomous.BatchRunService;
+import com.jar.flowcapture.autonomous.AutonomousRunner;
+import com.jar.flowcapture.autonomous.RunnerTestCase;
+import com.jar.flowcapture.autonomous.TestCaseDrafter;
 import com.jar.flowcapture.codegen.FileDiffService;
 import com.jar.flowcapture.library.FlowLibraryService;
 import com.jar.flowcapture.library.FragmentLibraryService;
@@ -53,6 +58,10 @@ public class FlowSessionController {
     private final OutputPathService outputPathService;
     private final FlowLibraryService flowLibraryService;
     private final StepCloner stepCloner;
+    private final StepRecordingService stepRecordingService;
+    private final AutonomousRunService autonomousRunService;
+    private final TestCaseDrafter testCaseDrafter;
+    private final BatchRunService batchRunService;
     private final FragmentLibraryService fragmentLibraryService;
     private final FileDiffService fileDiffService;
 
@@ -74,6 +83,10 @@ public class FlowSessionController {
                                   OutputPathService outputPathService,
                                   FlowLibraryService flowLibraryService,
                                   StepCloner stepCloner,
+                                  StepRecordingService stepRecordingService,
+                                  AutonomousRunService autonomousRunService,
+                                  TestCaseDrafter testCaseDrafter,
+                                  BatchRunService batchRunService,
                                   FragmentLibraryService fragmentLibraryService,
                                   FileDiffService fileDiffService) {
         this.appiumSessionService = appiumSessionService;
@@ -94,6 +107,10 @@ public class FlowSessionController {
         this.outputPathService = outputPathService;
         this.flowLibraryService = flowLibraryService;
         this.stepCloner = stepCloner;
+        this.stepRecordingService = stepRecordingService;
+        this.autonomousRunService = autonomousRunService;
+        this.testCaseDrafter = testCaseDrafter;
+        this.batchRunService = batchRunService;
         this.fragmentLibraryService = fragmentLibraryService;
         this.fileDiffService = fileDiffService;
     }
@@ -200,26 +217,17 @@ public class FlowSessionController {
      */
     @PostMapping("/step/tap")
     public StepResponse recordTap(@RequestBody TapRequest request) {
-        String pageSource = appiumSessionService.capturePageSource();
-        ClickResolverService.ResolvedElement resolved =
-                clickResolverService.resolve(pageSource, request.getX(), request.getY());
-
-        RecordedStep step = new RecordedStep();
-        step.setActionType(RecordedStep.ActionType.TAP);
-        step.setActionLabel(request.getActionLabel());
-        step.setCandidateLocators(resolved.candidates());
-        step.setElementFieldName(NameUtils.toFieldName(request.getActionLabel()));
-
-        appiumSessionService.tap(request.getX(), request.getY());
-        step.setScreenshotThumbnailBase64(captureThumbnailSafely());
+        // The device work and the appending live in StepRecordingService because the
+        // autonomous runner performs the identical action without an HTTP request. What stays
+        // here is what belongs to answering one: the preview, the reuse prompt, the warning.
+        var recorded = stepRecordingService.recordTap(request.getX(), request.getY(), request.getActionLabel());
+        RecordedStep step = recorded.step();
 
         ReusableMethod suggestion = methodCatalogService.suggestFor(step);
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        flow.addStep(step);
-        flowSessionService.persistCurrentState();
 
         return new StepResponse(step, suggestion, buildPreview(flow), existingLocatorFor(flow, step),
-                locatorWarningFor(resolved.candidates()));
+                locatorWarningFor(recorded.candidates()));
     }
 
     @Data
@@ -303,27 +311,12 @@ public class FlowSessionController {
 
     @PostMapping("/step/input")
     public StepResponse recordInput(@RequestBody InputStepRequest request) {
-        String pageSource = appiumSessionService.capturePageSource();
-        ClickResolverService.ResolvedElement resolved =
-                clickResolverService.resolve(pageSource, request.getX(), request.getY());
-
-        RecordedStep step = new RecordedStep();
-        step.setActionType(RecordedStep.ActionType.INPUT);
-        step.setActionLabel(request.getActionLabel());
-        step.setCandidateLocators(resolved.candidates());
-        step.setElementFieldName(NameUtils.toFieldName(request.getActionLabel()));
-        step.setInputValue(request.getValue());
-
-        appiumSessionService.tap(request.getX(), request.getY());
-        appiumSessionService.typeText(request.getValue());
-        step.setScreenshotThumbnailBase64(captureThumbnailSafely());
-
+        var recorded = stepRecordingService.recordInput(request.getX(), request.getY(),
+                request.getActionLabel(), request.getValue());
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        flow.addStep(step);
-        flowSessionService.persistCurrentState();
 
-        return new StepResponse(step, null, buildPreview(flow), existingLocatorFor(flow, step),
-                locatorWarningFor(resolved.candidates()));
+        return new StepResponse(recorded.step(), null, buildPreview(flow),
+                existingLocatorFor(flow, recorded.step()), locatorWarningFor(recorded.candidates()));
     }
 
     @Data
@@ -337,23 +330,9 @@ public class FlowSessionController {
     /** QA presses an explicit "I scrolled down/up" button rather than us inferring gestures — more reliable for v1. */
     @PostMapping("/step/scroll")
     public StepResponse recordScroll(@RequestBody ScrollRequest request) {
-        RecordedStep step = new RecordedStep();
-        step.setActionType(request.isDown() ? RecordedStep.ActionType.SCROLL_DOWN : RecordedStep.ActionType.SCROLL_UP);
-        step.setActionLabel(request.isDown() ? "scroll down" : "scroll up");
-
-        if (request.isDown()) {
-            appiumSessionService.scrollDown();
-        } else {
-            appiumSessionService.scrollUp();
-        }
-        step.setScreenshotThumbnailBase64(captureThumbnailSafely());
-
+        RecordedStep step = stepRecordingService.recordScroll(request.isDown()).step();
         ReusableMethod suggestion = methodCatalogService.suggestFor(step);
-        RecordedFlow flow = flowSessionService.requireCurrentFlow();
-        flow.addStep(step);
-        flowSessionService.persistCurrentState();
-
-        return new StepResponse(step, suggestion, buildPreview(flow));
+        return new StepResponse(step, suggestion, buildPreview(flowSessionService.requireCurrentFlow()));
     }
 
     @Data
@@ -1380,7 +1359,7 @@ public class FlowSessionController {
      * before. The page refuses to run against an older server rather than failing later with
      * a message about an int.
      */
-    static final int API_VERSION = 3;
+    static final int API_VERSION = 6;
 
     // --- Fragments: runs of steps that can be dropped into any flow --------------------
 
@@ -1597,6 +1576,187 @@ public class FlowSessionController {
                 fileDiffService.diff("Test",
                         fileWriterService.testFileFor(area.getTestRelativePath(), test.className()).toString(),
                         test.fileContent()));
+    }
+
+
+    // --- Autopilot: a written test case, driven on the device ----------------------------
+
+    /**
+     * Starts a flow and hands the device to the runner.
+     *
+     * The flow is started here, exactly as {@code /start} does for a person, because what the
+     * runner produces has to be an ordinary recording — same locator index refresh, same
+     * target area, same everything. The only difference is who decides where to tap.
+     */
+    @PostMapping("/autonomous/run")
+    public Map<String, Object> startAutonomousRun(@RequestBody AutonomousRunRequest request) {
+        if (autonomousRunService.isRunning()) {
+            throw new IllegalStateException("A run is already in progress — stop it before starting another");
+        }
+        List<String> steps = request.getSteps() == null ? List.of() : request.getSteps().stream()
+                .map(String::trim)
+                .filter(line -> !line.isBlank())
+                .toList();
+        RunnerTestCase testCase = new RunnerTestCase(request.getName(), steps);
+
+        locatorIndexService.refresh();
+        replayGate.clear();
+        RecordedFlow flow = flowSessionService.startNewFlow(request.getName());
+        flow.setTargetArea(request.getTargetArea() != null ? request.getTargetArea() : TargetArea.GOLD);
+        flowSessionService.persistCurrentState();
+
+        AutonomousRunner.Settings settings = new AutonomousRunner.Settings();
+        if (request.getStepBudget() != null && request.getStepBudget() > 0) {
+            settings.setStepBudget(request.getStepBudget());
+        }
+        settings.setStopOnLowConfidence(Boolean.TRUE.equals(request.getStopOnLowConfidence()));
+
+        autonomousRunService.start(testCase, settings);
+        return Map.of("started", true, "flowName", flow.getFlowName());
+    }
+
+
+    /**
+     * Drafts test cases from a ticket or PRD section.
+     *
+     * Drafting and running are separate on purpose: a person reads what came back, edits it,
+     * and picks one. A tool that read a ticket and immediately started driving the phone would
+     * be impressive once and untrusted thereafter.
+     */
+    @PostMapping("/autonomous/draft")
+    public Map<String, Object> draftTestCases(@RequestBody DraftRequest request) {
+        TestCaseDrafter.Result result = testCaseDrafter.draft(request.getText());
+        if (result instanceof TestCaseDrafter.Result.Failed failed) {
+            return Map.of("ok", false, "message", failed.message());
+        }
+        TestCaseDrafter.Result.Drafted drafted = (TestCaseDrafter.Result.Drafted) result;
+        return Map.of("ok", true, "cases", drafted.cases());
+    }
+
+    @Data
+    public static class DraftRequest {
+        private String text;
+    }
+
+
+    /**
+     * Runs every drafted case, one after another, unattended.
+     *
+     * The single-case endpoint stays: a person debugging one case does not want five others
+     * running first. This is for the other half of the job — a ticket arrives, and nobody
+     * wants to sit clicking Run six times.
+     */
+    @PostMapping("/autonomous/batch")
+    public Map<String, Object> startBatch(@RequestBody BatchRequest request) {
+        List<RunnerTestCase> cases = (request.getCases() == null ? List.<BatchCase>of() : request.getCases())
+                .stream()
+                .map(c -> new RunnerTestCase(c.getName(), c.getSteps() == null ? List.<String>of()
+                        : c.getSteps().stream().map(String::trim).filter(line -> !line.isBlank()).toList()))
+                .filter(c -> c.name() != null && !c.name().isBlank() && !c.steps().isEmpty())
+                .toList();
+        if (cases.isEmpty()) {
+            throw new IllegalArgumentException("None of those cases had both a name and steps");
+        }
+
+        locatorIndexService.refresh();
+        replayGate.clear();
+
+        AutonomousRunner.Settings settings = new AutonomousRunner.Settings();
+        if (request.getStepBudget() != null && request.getStepBudget() > 0) {
+            settings.setStepBudget(request.getStepBudget());
+        }
+        settings.setStopOnLowConfidence(Boolean.TRUE.equals(request.getStopOnLowConfidence()));
+
+        batchRunService.start(cases,
+                request.getTargetArea() != null ? request.getTargetArea() : TargetArea.GOLD, settings);
+        return Map.of("started", true, "cases", cases.size());
+    }
+
+    @GetMapping("/autonomous/batch/status")
+    public Map<String, Object> batchStatus() {
+        var batch = batchRunService.batch();
+        Map<String, Object> status = new java.util.LinkedHashMap<>();
+        status.put("running", batchRunService.isRunning());
+        if (batch == null) {
+            status.put("idle", true);
+            return status;
+        }
+        status.put("finished", batch.finished());
+        status.put("passed", batch.passed());
+        status.put("currentTurns", batch.currentTurns());
+        status.put("cases", batch.cases().stream().map(c -> {
+            Map<String, Object> one = new java.util.LinkedHashMap<>();
+            one.put("name", c.name());
+            one.put("state", c.state());
+            if (c.report() != null) {
+                one.put("outcome", c.report().outcome().name());
+                one.put("success", c.report().outcome().isSuccess());
+                one.put("reason", c.report().reason());
+                one.put("stepsRecorded", c.report().stepsRecorded());
+            }
+            return one;
+        }).toList());
+        return status;
+    }
+
+    @PostMapping("/autonomous/batch/stop")
+    public Map<String, Object> stopBatch() {
+        batchRunService.stop();
+        // Stops after the case in flight, not mid-case: a half-driven case saved to the
+        // library would look like a finished one later.
+        return Map.of("stopping", true);
+    }
+
+    @Data
+    public static class BatchRequest {
+        private List<BatchCase> cases;
+        private TargetArea targetArea;
+        private Integer stepBudget;
+        private Boolean stopOnLowConfidence;
+    }
+
+    @Data
+    public static class BatchCase {
+        private String name;
+        private List<String> steps;
+    }
+
+    @GetMapping("/autonomous/status")
+    public Map<String, Object> autonomousStatus() {
+        var progress = autonomousRunService.progress();
+        Map<String, Object> status = new java.util.LinkedHashMap<>();
+        status.put("running", autonomousRunService.isRunning());
+        if (progress == null) {
+            status.put("idle", true);
+            return status;
+        }
+        status.put("testCaseName", progress.testCaseName());
+        status.put("turns", progress.turns());
+        status.put("finished", progress.finished());
+        if (progress.report() != null) {
+            status.put("outcome", progress.report().outcome().name());
+            status.put("success", progress.report().isSuccess());
+            status.put("reason", progress.report().reason());
+            status.put("stepsRecorded", progress.report().stepsRecorded());
+        }
+        return status;
+    }
+
+    @PostMapping("/autonomous/stop")
+    public Map<String, Object> stopAutonomousRun() {
+        autonomousRunService.stop();
+        // Stops between turns, not mid-action, so the flow is never left with a tap that
+        // happened and was not recorded.
+        return Map.of("stopping", true);
+    }
+
+    @Data
+    public static class AutonomousRunRequest {
+        private String name;
+        private List<String> steps;
+        private TargetArea targetArea;
+        private Integer stepBudget;
+        private Boolean stopOnLowConfidence;
     }
 
     @GetMapping("/current")

@@ -1649,7 +1649,8 @@ function stepRow(step, position) {
     const tools = document.createElement('span');
     tools.className = 'step-tools';
 
-    if (step.actionType === 'TAP' || step.actionType === 'INPUT' || step.actionType === 'SCREEN_BOUNDARY') {
+    if (step.actionType === 'TAP' || step.actionType === 'INPUT'
+        || step.actionType === 'CHECK' || step.actionType === 'SCREEN_BOUNDARY') {
         tools.appendChild(toolButton('rename', 'Rename this step — the name becomes the locator field name',
             async () => {
                 const next = window.prompt('Step name:', step.actionLabel || '');
@@ -3233,7 +3234,7 @@ async function renderRecentOutputPaths() {
 // of type 'java.lang.String' to required type 'int'". That message is true and useless. This
 // turns it into the sentence that actually helps.
 
-const EXPECTED_API_VERSION = 3;
+const EXPECTED_API_VERSION = 6;
 const staleServerBanner = el('staleServerBanner');
 
 async function checkServerBuild() {
@@ -3618,3 +3619,386 @@ function contextWindow(lines, context) {
     });
     return out;
 }
+
+// --- Autopilot: a written test case, driven on the device -----------------------------------
+//
+// A run takes minutes — one model call per action — so starting one returns immediately and
+// this polls. The step list fills in as it goes on purpose: watching it is how somebody
+// decides to press stop at turn 3 rather than reading a wrong flow at turn 30.
+
+const autopilotBtn = el('autopilotBtn');
+const autopilotModal = el('autopilotModal');
+const autopilotNameInput = el('autopilotName');
+const autopilotStepsInput = el('autopilotSteps');
+const autopilotBudget = el('autopilotBudget');
+const autopilotStopUnsure = el('autopilotStopUnsure');
+const autopilotRunBtn = el('autopilotRunBtn');
+const autopilotCancelBtn = el('autopilotCancelBtn');
+
+const autopilotBanner = el('autopilotBanner');
+const autopilotState = el('autopilotState');
+const autopilotNameLabel = el('autopilotRunName');
+const autopilotStopBtn = el('autopilotStopBtn');
+const autopilotDismissBtn = el('autopilotDismissBtn');
+const autopilotTurns = el('autopilotTurns');
+
+let autopilotPoll = null;
+let autopilotTurnCount = 0;
+
+autopilotBtn.addEventListener('click', () => {
+    autopilotNameInput.value = '';
+    autopilotStepsInput.value = '';
+    autopilotModal.classList.remove('hidden');
+    autopilotNameInput.focus();
+});
+
+autopilotCancelBtn.addEventListener('click', () => autopilotModal.classList.add('hidden'));
+
+autopilotRunBtn.addEventListener('click', guarded(async () => {
+    const name = autopilotNameInput.value.trim();
+    const steps = autopilotStepsInput.value.split('\n').map(line => line.trim()).filter(Boolean);
+    if (!name) { showError('Name the flow — it becomes the generated class name'); return; }
+    if (!steps.length) { showError('Write at least one step'); return; }
+
+    await api('/api/flow/autonomous/run', 'POST', {
+        name,
+        steps,
+        targetArea: targetAreaSelect.value || null,
+        stepBudget: parseInt(autopilotBudget.value, 10) || null,
+        stopOnLowConfidence: autopilotStopUnsure.checked,
+    });
+
+    autopilotModal.classList.add('hidden');
+    autopilotTurnCount = 0;
+    autopilotTurns.innerHTML = '';
+    autopilotBanner.classList.remove('hidden');
+    autopilotDismissBtn.classList.add('hidden');
+    autopilotStopBtn.classList.remove('hidden');
+    startAutopilotPolling();
+}));
+
+autopilotStopBtn.addEventListener('click', guarded(async () => {
+    autopilotStopBtn.disabled = true;
+    // One Stop button, two things it might be stopping. Telling both is simpler than tracking
+    // which is live, and stopping something already stopped does nothing.
+    await api('/api/flow/autonomous/stop', 'POST', {});
+    await api('/api/flow/autonomous/batch/stop', 'POST', {});
+    autopilotState.textContent = 'stopping…';
+    autopilotStopBtn.disabled = false;
+}));
+
+autopilotDismissBtn.addEventListener('click', () => autopilotBanner.classList.add('hidden'));
+
+function startAutopilotPolling() {
+    if (autopilotPoll) clearInterval(autopilotPoll);
+    autopilotPoll = setInterval(pollAutopilot, 2000);
+    pollAutopilot();
+}
+
+async function pollAutopilot() {
+    let status;
+    try {
+        status = await api('/api/flow/autonomous/status');
+    } catch (e) {
+        // A failed poll is not a failed run. Keep polling; the next one usually lands.
+        return;
+    }
+    if (status.idle) return;
+
+    autopilotNameLabel.textContent = status.testCaseName || '';
+    renderAutopilotTurns(status.turns || []);
+
+    if (!status.finished) {
+        autopilotState.textContent = 'running';
+        autopilotState.className = 'autopilot-state state-running';
+        // The step list is the point: it fills in as the device is driven.
+        await reloadFlow();
+        return;
+    }
+
+    clearInterval(autopilotPoll);
+    autopilotPoll = null;
+    autopilotStopBtn.classList.add('hidden');
+    autopilotDismissBtn.classList.remove('hidden');
+    autopilotStopBtn.disabled = false;
+
+    autopilotState.textContent = outcomeWording(status);
+    autopilotState.className = 'autopilot-state ' + (status.success ? 'state-done' : 'state-stopped');
+    autopilotNameLabel.textContent = status.reason || '';
+    await reloadFlow();
+
+    // Deliberately no banner at the top: the autopilot panel sits right above the step list
+    // and already says what happened and why. Saying it twice reads as two problems.
+}
+
+/** Said as what happened, not as an enum name. */
+function outcomeWording(status) {
+    return {
+        DONE: 'finished',
+        STUCK: 'stopped — it was not sure',
+        NO_PROGRESS: 'stopped — nothing was changing',
+        LOOPING: 'stopped — going in circles',
+        LEFT_THE_APP: 'stopped — it left the app',
+        BUDGET_EXHAUSTED: 'stopped — ran out of actions',
+        MODEL_UNAVAILABLE: 'stopped — no usable answer',
+        CANCELLED: 'stopped by you',
+    }[status.outcome] || 'stopped';
+}
+
+function renderAutopilotTurns(turns) {
+    if (turns.length === autopilotTurnCount) return;
+    autopilotTurnCount = turns.length;
+    autopilotTurns.innerHTML = '';
+    turns.forEach(turn => {
+        const row = document.createElement('div');
+        row.className = 'autopilot-turn' + (turn.action === 'rejected' ? ' turn-rejected' : '');
+
+        const number = document.createElement('span');
+        number.className = 'turn-number';
+        number.textContent = turn.number;
+        row.appendChild(number);
+
+        const action = document.createElement('span');
+        action.className = 'turn-action';
+        action.textContent = turn.action;
+        row.appendChild(action);
+
+        const why = document.createElement('span');
+        why.className = 'turn-why';
+        why.textContent = turn.reasoning || '';
+        row.appendChild(why);
+
+        if (turn.note) {
+            const note = document.createElement('span');
+            note.className = 'turn-note';
+            note.textContent = '· ' + turn.note;
+            row.appendChild(note);
+        }
+        autopilotTurns.appendChild(row);
+    });
+    autopilotTurns.scrollTop = autopilotTurns.scrollHeight;
+}
+
+// A run outlives the page: reloading mid-run should pick it back up rather than lose it.
+(async () => {
+    try {
+        const status = await api('/api/flow/autonomous/status');
+        if (status && status.running) {
+            autopilotBanner.classList.remove('hidden');
+            startAutopilotPolling();
+        }
+    } catch (e) {
+        // No server yet, or an older build — the stale-build banner covers that case.
+    }
+})();
+
+// --- Autopilot: drafting test cases from a ticket -------------------------------------------
+//
+// Drafting and running are kept apart deliberately. A tool that read a ticket and immediately
+// started driving the phone would be impressive once and untrusted after that; this writes the
+// cases, and a person reads them, edits them and picks one.
+
+const autopilotDraftBtn = el('autopilotDraftBtn');
+const autopilotDraftHint = el('autopilotDraftHint');
+const autopilotDraftArea = el('autopilotDraftArea');
+const autopilotTicket = el('autopilotTicket');
+const autopilotDraftGo = el('autopilotDraftGo');
+const autopilotDraftCancel = el('autopilotDraftCancel');
+const autopilotDraftStatus = el('autopilotDraftStatus');
+const autopilotDraftResults = el('autopilotDraftResults');
+
+autopilotDraftBtn.addEventListener('click', () => {
+    autopilotDraftArea.classList.remove('hidden');
+    autopilotDraftBtn.classList.add('hidden');
+    autopilotDraftHint.classList.add('hidden');
+    autopilotTicket.focus();
+});
+
+autopilotDraftCancel.addEventListener('click', () => closeDraftArea());
+
+function closeDraftArea() {
+    autopilotDraftArea.classList.add('hidden');
+    autopilotDraftBtn.classList.remove('hidden');
+    autopilotDraftHint.classList.remove('hidden');
+    autopilotDraftStatus.textContent = '';
+}
+
+autopilotDraftGo.addEventListener('click', guarded(async () => {
+    const text = autopilotTicket.value.trim();
+    if (!text) { showError('Paste a ticket, a PRD section, or describe the feature'); return; }
+
+    autopilotDraftGo.disabled = true;
+    autopilotDraftStatus.textContent = 'reading…';
+    autopilotDraftResults.innerHTML = '';
+    try {
+        const resp = await api('/api/flow/autonomous/draft', 'POST', { text });
+        if (!resp.ok) {
+            // Not an error dialog: "nothing here a phone can do" is a real answer to a ticket
+            // that turned out to be a copy change.
+            autopilotDraftStatus.textContent = resp.message || 'nothing came back';
+            return;
+        }
+        autopilotDraftStatus.textContent = resp.cases.length + ' case(s) — click one to use it';
+        draftedCases = resp.cases;
+        autopilotBatchBar.classList.toggle('hidden', resp.cases.length < 2);
+        renderDrafts(resp.cases);
+    } finally {
+        autopilotDraftGo.disabled = false;
+    }
+}));
+
+function renderDrafts(cases) {
+    autopilotDraftResults.innerHTML = '';
+    cases.forEach(c => {
+        const card = document.createElement('div');
+        card.className = 'draft-case';
+        card.title = 'Use this one';
+
+        const head = document.createElement('div');
+        const name = document.createElement('span');
+        name.className = 'draft-case-name';
+        name.textContent = c.name;
+        head.appendChild(name);
+        if (c.covers) {
+            const covers = document.createElement('span');
+            covers.className = 'draft-case-covers';
+            covers.textContent = c.covers;
+            head.appendChild(covers);
+        }
+        card.appendChild(head);
+
+        const list = document.createElement('ol');
+        c.steps.forEach(step => {
+            const li = document.createElement('li');
+            li.textContent = step;
+            list.appendChild(li);
+        });
+        card.appendChild(list);
+
+        // Chosen, not run: the steps land in the form so they can still be edited.
+        card.addEventListener('click', () => {
+            autopilotNameInput.value = c.name;
+            autopilotStepsInput.value = c.steps.join('\n');
+            closeDraftArea();
+        });
+        autopilotDraftResults.appendChild(card);
+    });
+}
+
+// --- Autopilot: running a whole ticket ------------------------------------------------------
+//
+// One case at a time was still somebody clicking Run, reading the result, resetting the phone
+// and clicking Run again — six times for the six cases a ticket produces. This is the half of
+// the job that was left.
+
+let draftedCases = [];
+const autopilotBatchBar = el('autopilotBatchBar');
+const autopilotBatchGo = el('autopilotBatchGo');
+const autopilotCases = el('autopilotCases');
+let batchPoll = null;
+
+autopilotBatchGo.addEventListener('click', guarded(async () => {
+    if (!draftedCases.length) return;
+
+    await api('/api/flow/autonomous/batch', 'POST', {
+        cases: draftedCases,
+        targetArea: targetAreaSelect.value || null,
+        stepBudget: parseInt(autopilotBudget.value, 10) || null,
+        stopOnLowConfidence: autopilotStopUnsure.checked,
+    });
+
+    autopilotModal.classList.add('hidden');
+    closeDraftArea();
+    autopilotTurns.innerHTML = '';
+    autopilotTurnCount = 0;
+    autopilotBanner.classList.remove('hidden');
+    autopilotDismissBtn.classList.add('hidden');
+    autopilotStopBtn.classList.remove('hidden');
+    startBatchPolling();
+}));
+
+function startBatchPolling() {
+    if (batchPoll) clearInterval(batchPoll);
+    // Slower than the single-case poll: a batch runs for many minutes and the per-case list
+    // changes far less often than the turn log inside one case.
+    batchPoll = setInterval(pollBatch, 3000);
+    pollBatch();
+}
+
+async function pollBatch() {
+    let status;
+    try {
+        status = await api('/api/flow/autonomous/batch/status');
+    } catch (e) {
+        return;
+    }
+    if (status.idle) return;
+
+    renderBatchCases(status.cases || []);
+    renderAutopilotTurns(status.currentTurns || []);
+
+    const done = status.cases.filter(c => c.state === 'finished').length;
+    if (!status.finished) {
+        autopilotState.textContent = 'running';
+        autopilotState.className = 'autopilot-state state-running';
+        autopilotNameLabel.textContent = `${done} of ${status.cases.length} done`;
+        await reloadFlow();
+        return;
+    }
+
+    clearInterval(batchPoll);
+    batchPoll = null;
+    autopilotStopBtn.classList.add('hidden');
+    autopilotDismissBtn.classList.remove('hidden');
+
+    const all = status.cases.length;
+    autopilotState.textContent = `${status.passed} of ${all} passed`;
+    autopilotState.className = 'autopilot-state ' + (status.passed === all ? 'state-done' : 'state-stopped');
+    autopilotNameLabel.textContent = 'each case is saved under Past flows';
+    await reloadFlow();
+}
+
+function renderBatchCases(cases) {
+    autopilotCases.innerHTML = '';
+    cases.forEach(c => {
+        const row = document.createElement('div');
+        let cls = 'batch-case';
+        if (c.state === 'running') cls += ' case-running';
+        else if (c.success === true) cls += ' case-passed';
+        else if (c.state === 'finished') cls += ' case-failed';
+        row.className = cls;
+
+        const state = document.createElement('span');
+        state.className = 'case-state';
+        state.textContent = c.state === 'finished' ? (c.success ? 'passed' : 'stopped') : c.state;
+        row.appendChild(state);
+
+        const name = document.createElement('span');
+        name.className = 'case-name';
+        name.textContent = c.name;
+        row.appendChild(name);
+
+        if (c.reason) {
+            const why = document.createElement('span');
+            why.className = 'case-why';
+            // Why it stopped matters more than that it stopped: BUDGET_EXHAUSTED and
+            // LEFT_THE_APP mean completely different things about the feature.
+            why.textContent = c.reason;
+            row.appendChild(why);
+        }
+        autopilotCases.appendChild(row);
+    });
+}
+
+// A batch outlives the page too, and it outlives it for much longer than a single case.
+(async () => {
+    try {
+        const status = await api('/api/flow/autonomous/batch/status');
+        if (status && status.running) {
+            autopilotBanner.classList.remove('hidden');
+            startBatchPolling();
+        }
+    } catch (e) {
+        // Covered by the stale-build banner.
+    }
+})();
