@@ -211,4 +211,25 @@ class ScreenDigestServiceTest {
         // way to know the thing it wants was dropped.
         assertTrue(digest.asPromptText().contains("truncated"), digest.asPromptText());
     }
+
+    @Test
+    void onlyAnElementWithNothingElseToGoByCarriesItsPosition() {
+        var digest = digestOf("""
+                <hierarchy>
+                  <android.view.View class="android.view.View" resource-id=""
+                      content-desc="" text="" bounds="[0,500][540,900]" clickable="true" enabled="true"/>
+                  <android.widget.Button class="android.widget.Button" resource-id="com.jar.app:id/next"
+                      content-desc="" text="Next" bounds="[40,100][1040,220]" clickable="true" enabled="true"/>
+                </hierarchy>
+                """);
+
+        String[] lines = digest.asPromptText().split("\n");
+        String named = java.util.Arrays.stream(lines).filter(l -> l.contains("id=next")).findFirst().orElseThrow();
+        String bare = java.util.Arrays.stream(lines).filter(l -> l.contains(" View")).findFirst().orElseThrow();
+
+        // A bare Compose card is told apart from its neighbours only by where it sits, so that
+        // stays. A named element needs no position: the model never acts on coordinates.
+        assertTrue(bare.contains("at=(270,700)"), bare);
+        assertFalse(named.contains("at=("), named);
+    }
 }

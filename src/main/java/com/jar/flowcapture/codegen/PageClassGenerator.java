@@ -367,13 +367,29 @@ public class PageClassGenerator {
                 // the literal that happened to be typed while recording — the difference
                 // between one flow covering three amounts and three flows differing by one
                 // character.
-                case INPUT -> stepOut.append("        waitForClick(")
-                        .append(elementRef(step, locatorFieldName, extraImports, reusedLocatorClasses))
-                        .append(").sendKeys(")
-                        .append(step.getParameterName() == null || step.getParameterName().isBlank()
-                                ? "\"" + JavaLiteralEscaper.escape(step.getInputValue()) + "\""
-                                : NameUtils.toFieldName(step.getParameterName()))
-                        .append(");\n");
+                case INPUT -> {
+                    String ref = elementRef(step, locatorFieldName, extraImports, reusedLocatorClasses);
+                    String value = step.getParameterName() == null || step.getParameterName().isBlank()
+                            ? "\"" + JavaLiteralEscaper.escape(step.getInputValue()) + "\""
+                            : NameUtils.toFieldName(step.getParameterName());
+                    if (isWebStep(step)) {
+                        // Inside the WebView, chromedriver's sendKeys behaves as in a browser.
+                        stepOut.append("        waitForClick(").append(ref).append(").sendKeys(")
+                                .append(value).append(");\n");
+                    } else {
+                        // Native: sendKeys ADDS to the field (2000 + "5" = 20005 on the Instant
+                        // Save amount box) and clear() does nothing on that Compose field. The
+                        // driver's replace sets exactly the value. The locator is an
+                        // AppiumFieldDecorator proxy: a RemoteWebElement subclass whose getId()
+                        // is forwarded to the element it finds, so the cast and the id are real.
+                        extraImports.add("basePackage.DriverFactory");
+                        extraImports.add("java.util.Map");
+                        extraImports.add("org.openqa.selenium.remote.RemoteWebElement");
+                        stepOut.append("        DriverFactory.driver.executeScript(\"mobile: replaceElementValue\", Map.of(\n")
+                                .append("                \"elementId\", ((RemoteWebElement) waitForClick(").append(ref)
+                                .append(")).getId(), \"text\", ").append(value).append("));\n");
+                    }
+                }
 
                 case SCROLL_DOWN, SCROLL_UP -> {
                     ReusableMethod reused = matchedMethod(step);
@@ -631,5 +647,11 @@ public class PageClassGenerator {
     private String commentSafe(String s) {
         if (s == null) return "";
         return s.replace("\n", " ").replace("\r", " ");
+    }
+
+    /** A step recorded inside the WebView: its locators are web ones (id, CSS, XPath on the DOM). */
+    static boolean isWebStep(RecordedStep step) {
+        return step.getCandidateLocators() != null && step.getCandidateLocators().stream()
+                .anyMatch(c -> c.getStrategy() != null && c.getStrategy().name().startsWith("WEB_"));
     }
 }

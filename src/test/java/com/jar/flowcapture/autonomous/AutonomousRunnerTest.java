@@ -6,6 +6,9 @@ import com.jar.flowcapture.capture.CandidateLocator;
 import com.jar.flowcapture.capture.RecordedStep;
 import com.jar.flowcapture.capture.StepAssertion;
 import com.jar.flowcapture.capture.StepRecordingService;
+import com.jar.flowcapture.capture.UtilityArgs;
+import com.jar.flowcapture.catalog.MethodCatalogService;
+import com.jar.flowcapture.catalog.ReusableMethod;
 import com.jar.flowcapture.config.FlowCaptureProperties;
 import com.jar.flowcapture.inspect.PageSourceTreeService;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,13 +37,65 @@ class AutonomousRunnerTest {
         boolean frozen;
         String warning;
         final List<String> taps = new ArrayList<>();
+        /** Reads it takes for a touch to show on screen — a network call, an animation. */
+        int lag;
+        private int pendingReads;
+        /** Reads that come back blank first — a screen still loading in. */
+        int blankReads;
+        /** When true, scrolling moves nothing: the list has run out. */
+        boolean listEnd;
+
+        /** True while the driver is in the WebView context. */
+        boolean web;
+        /** When true, the native screen carries a WebView. */
+        boolean showsWebView;
+        /** When true, reading the WebView fails, as it does when its page goes away. */
+        boolean webBreaks;
+        int webScrolls;
 
         FakeDevice() {
             super(new FlowCaptureProperties());
         }
 
         @Override
+        public boolean isInWebView() {
+            return web;
+        }
+
+        @Override
+        public synchronized void switchToNative() {
+            web = false;
+        }
+
+        @Override
+        public synchronized String webSnapshot() {
+            if (webBreaks) throw new IllegalStateException("chromedriver went away");
+            // y moves with every touch, so the page reads as changed after an action.
+            return ("[{\"tag\":\"button\",\"id\":\"homescreen-one-time-buy-button\",\"text\":\"Buy once\","
+                    + "\"clickable\":true,\"enabled\":true,\"x\":10,\"y\":%d,\"w\":200,\"h\":40},"
+                    + "{\"tag\":\"input\",\"testAttr\":\"data-testid\",\"testValue\":\"amount\","
+                    + "\"labelAttr\":\"placeholder\",\"label\":\"Amount\",\"editable\":true,\"enabled\":true,"
+                    + "\"x\":10,\"y\":300,\"w\":300,\"h\":40}]").formatted(100 + version);
+        }
+
+        @Override
+        public synchronized void scrollWebPage(boolean down) {
+            webScrolls++;
+            touched();
+        }
+
+        @Override
         public synchronized String capturePageSource() {
+            if (blankReads > 0) {
+                blankReads--;
+                return """
+                        <hierarchy>
+                          <android.widget.FrameLayout class="android.widget.FrameLayout" resource-id=""
+                              content-desc="" text="" bounds="[0,0][1080,2400]" clickable="false" enabled="true"/>
+                        </hierarchy>
+                        """;
+            }
+            if (pendingReads > 0 && --pendingReads == 0) version++;
             return """
                     <hierarchy>
                       <android.widget.FrameLayout class="android.widget.FrameLayout" resource-id="com.jar.app:id/screen%d"
@@ -49,9 +104,13 @@ class AutonomousRunnerTest {
                             content-desc="" text="Next" bounds="[40,100][1040,220]" clickable="true" enabled="true"/>
                         <android.widget.EditText class="android.widget.EditText" resource-id="com.jar.app:id/amount"
                             content-desc="" text="" bounds="[40,300][1040,400]" clickable="true" enabled="true"/>
+                        %s
                       </android.widget.FrameLayout>
                     </hierarchy>
-                    """.formatted(version);
+                    """.formatted(version, showsWebView
+                    ? "<android.webkit.WebView class=\"android.webkit.WebView\" resource-id=\"\" content-desc=\"\" text=\"\" "
+                      + "bounds=\"[0,500][1080,2400]\" clickable=\"false\" enabled=\"true\"/>"
+                    : "");
         }
 
         @Override
@@ -65,7 +124,9 @@ class AutonomousRunnerTest {
         }
 
         void touched() {
-            if (!frozen) version++;
+            if (frozen) return;
+            if (lag > 0) pendingReads = lag;
+            else version++;
         }
     }
 
@@ -75,9 +136,17 @@ class AutonomousRunnerTest {
         final List<RecordedStep> steps = new ArrayList<>();
         final List<String> checkedAt = new ArrayList<>();
         boolean ambiguous;
+        /** What a helper throws, standing in for the executor's "could not". */
+        String utilityFailure;
+        /** RETURN_TO_HOME calls that succeed before the rest throw "never got home". */
+        int homeCallsThatWork = Integer.MAX_VALUE;
+        /** When true, a helper leaves the screen as it was — its target was already there. */
+        boolean utilityMovesNothing;
+        final List<UtilityArgs> utilityArgs = new ArrayList<>();
+        final List<String> resolvedAt = new ArrayList<>();
 
         FakeRecorder(FakeDevice device) {
-            super(device, null, null);
+            super(device, null, null, null, null);
             this.device = device;
         }
 
@@ -108,6 +177,69 @@ class AutonomousRunnerTest {
                     new CandidateLocator(CandidateLocator.Strategy.RESOURCE_ID, "com.jar.app:id/amount", "EditText")));
             steps.add(step);
             return new Recorded(step, step.getCandidateLocators());
+        }
+
+        @Override
+        public List<CandidateLocator> candidatesAt(int x, int y) {
+            resolvedAt.add(x + "," + y);
+            return List.of(new CandidateLocator(CandidateLocator.Strategy.RESOURCE_ID, "com.jar.app:id/next", "Button"));
+        }
+
+        final List<List<CandidateLocator>> webTaps = new ArrayList<>();
+
+        private Recorded webStep(RecordedStep.ActionType type, String label, List<CandidateLocator> candidates) {
+            if (candidates.isEmpty()) throw new IllegalArgumentException("nothing to find it by");
+            device.touched();
+            RecordedStep step = new RecordedStep();
+            step.setActionType(type);
+            step.setActionLabel(label);
+            step.setCandidateLocators(candidates);
+            steps.add(step);
+            return new Recorded(step, candidates);
+        }
+
+        @Override
+        public Recorded recordWebTap(List<CandidateLocator> candidates, String label) {
+            webTaps.add(candidates);
+            return webStep(RecordedStep.ActionType.TAP, label, candidates);
+        }
+
+        @Override
+        public Recorded recordWebInput(List<CandidateLocator> candidates, String label, String value) {
+            Recorded recorded = webStep(RecordedStep.ActionType.INPUT, label, candidates);
+            recorded.step().setInputValue(value);
+            return recorded;
+        }
+
+        @Override
+        public Recorded recordWebCheck(List<CandidateLocator> candidates, String label, StepAssertion assertion) {
+            RecordedStep step = new RecordedStep();
+            step.setActionType(RecordedStep.ActionType.CHECK);
+            step.setCandidateLocators(candidates);
+            step.setAssertion(assertion);
+            steps.add(step);
+            return new Recorded(step, candidates);
+        }
+
+        @Override
+        public Recorded recordUtility(ReusableMethod method, UtilityArgs args) {
+            if (utilityFailure != null) throw new IllegalArgumentException(utilityFailure);
+            if (method.getKind() == ReusableMethod.Kind.RETURN_TO_HOME && homeCallsThatWork-- <= 0) {
+                throw new IllegalArgumentException("the profile icon never appeared");
+            }
+            // The real executor switches the driver's context; so does this.
+            if (method.getKind() == ReusableMethod.Kind.SWITCH_TO_WEBVIEW) device.web = true;
+            if (method.getKind() == ReusableMethod.Kind.SWITCH_TO_NATIVE) device.web = false;
+            device.taps.add("utility " + method.getKind());
+            if (!utilityMovesNothing) device.touched();
+            utilityArgs.add(args);
+            RecordedStep step = new RecordedStep();
+            step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
+            step.setActionLabel(method.getHumanDescription());
+            step.setUtilityMethodKind(method.getKind().name());
+            step.setUtilityArgs(args);
+            steps.add(step);
+            return new Recorded(step, List.of());
         }
 
         @Override
@@ -161,7 +293,7 @@ class AutonomousRunnerTest {
 
         @Override
         public Recorded recordScroll(boolean down) {
-            device.touched();
+            if (!device.listEnd) device.touched();
             RecordedStep step = new RecordedStep();
             step.setActionType(down ? RecordedStep.ActionType.SCROLL_DOWN : RecordedStep.ActionType.SCROLL_UP);
             steps.add(step);
@@ -176,6 +308,7 @@ class AutonomousRunnerTest {
         boolean available = true;
         RuntimeException throwThis;
         final List<List<BifrostClient.Message>> seen = new ArrayList<>();
+        String systemContext;
 
         ScriptedModel say(String... lines) {
             for (String line : lines) replies.add(line);
@@ -186,6 +319,7 @@ class AutonomousRunnerTest {
         public String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens) {
             if (throwThis != null) throw throwThis;
             seen.add(List.copyOf(conversation));
+            this.systemContext = systemContext;
             return replies.isEmpty() ? last : replies.poll();
         }
 
@@ -206,11 +340,23 @@ class AutonomousRunnerTest {
         recorder = new FakeRecorder(device);
         model = new ScriptedModel();
         settings = new AutonomousRunner.Settings();
+        // Real runs give the device five seconds to respond. Here a frozen device would cost
+        // that on every turn, so the wait is cut down; tests about waiting set their own.
+        settings.setSettleTimeoutMs(30);
+        settings.setSettlePollMs(1);
+        // The tests below are about the turns between; home-to-home has its own tests.
+        settings.setHomeToHome(false);
     }
+
+    private static String scroll(String direction) {
+        return "{\"action\":\"SCROLL\",\"direction\":\"" + direction + "\",\"reasoning\":\"look further\"}";
+    }
+
+    private static final String DONE = "{\"action\":\"DONE\",\"reasoning\":\"done\"}";
 
     private AutonomousRunner runner() {
         return new AutonomousRunner(device, new PageSourceTreeService(), new ScreenDigestService(),
-                new DecisionParser(), model, recorder);
+                new DecisionParser(new MethodCatalogService()), model, recorder);
     }
 
     private final RunnerTestCase testCase =
@@ -490,5 +636,630 @@ class AutonomousRunnerTest {
         var report = runner().run(testCase, settings);
 
         assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+    }
+
+    // ---- scrolling ------------------------------------------------------------------------
+
+    @Test
+    void readingALongListIsNotALoop() {
+        // The bug this guards: every scroll used to share the fingerprint "SCROLL:null" in a
+        // count that ran for the whole run, so the third scroll anywhere ended it as LOOPING.
+        model.say(scroll("DOWN"), scroll("DOWN"), scroll("DOWN"), scroll("DOWN"), scroll("DOWN"), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        assertEquals(5, report.stepsRecorded());
+    }
+
+    @Test
+    void aRepeatedTapWithOtherActionsBetweenIsNotALoop() {
+        // Same cause, other shape: three taps on #2 across a run, never twice running, were
+        // counted together. A loop is the same thing again with nothing in between.
+        model.say(tapNext(), scroll("DOWN"), tapNext(), scroll("UP"), tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+    }
+
+    @Test
+    void scrollingOneWayWithoutEndIsStillStopped() {
+        // An endless feed keeps changing, so the end-of-list check never fires. The longer
+        // scroll leash still has an end.
+        for (int i = 0; i < AutonomousRunner.MAX_SCROLLS_IN_A_ROW; i++) model.say(scroll("DOWN"));
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.LOOPING, report.outcome());
+        assertTrue(report.reason().contains("SCROLL:DOWN"), report.reason());
+        assertEquals(AutonomousRunner.MAX_SCROLLS_IN_A_ROW - 1, report.stepsRecorded(),
+                "the scroll that tripped the check must not have been performed");
+    }
+
+    @Test
+    void theEndOfAListIsToldToTheModelRatherThanCalledAStall() {
+        device.listEnd = true;
+        model.say(scroll("DOWN"), tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        String afterScroll = model.seen.get(1).get(0).text();
+        assertTrue(afterScroll.contains("at the bottom"), afterScroll);
+        assertFalse(afterScroll.contains("Whatever you pressed did nothing"), afterScroll);
+    }
+
+    @Test
+    void scrollingIntoTheSameEndAgainIsAStall() {
+        // Told once that the list has run out, scrolling on into it is pressing something inert.
+        device.listEnd = true;
+        model.say(scroll("DOWN"), scroll("DOWN"), scroll("DOWN"));
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.NO_PROGRESS, report.outcome());
+        assertTrue(report.reason().contains("scroll down"), report.reason());
+    }
+
+    // ---- waiting for the device ----------------------------------------------------------
+
+    @Test
+    void aSlowScreenIsWaitedForRatherThanCalledStuck() {
+        // Each action takes three reads to show. Judged the instant after, both look like
+        // nothing happened — two of those and a working run used to end as NO_PROGRESS.
+        settings.setSettleTimeoutMs(2_000);
+        device.lag = 3;
+        model.say(tapNext(),
+                "{\"action\":\"INPUT\",\"nodeId\":3,\"label\":\"amount field\",\"value\":\"500\","
+                        + "\"reasoning\":\"step 2\"}",
+                DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        assertTrue(model.seen.stream().noneMatch(call -> call.get(0).text().contains("did not change")),
+                "a slow screen must not be reported to the model as unchanged");
+    }
+
+    @Test
+    void aScreenThatNeverRespondsSaysHowLongItWasGiven() {
+        device.frozen = true;
+        settings.setSettleTimeoutMs(40);
+        model.say(tapNext(), tapNext());
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.NO_PROGRESS, report.outcome());
+        // A reviewer reading the stop reason should not have to guess whether it waited.
+        assertTrue(report.reason().contains("for 40ms after each of the last 2 actions"), report.reason());
+        assertTrue(report.reason().contains("tap \"next cta\""), report.reason());
+    }
+
+    @Test
+    void aBlankLoadingScreenIsWaitedOutBeforeTheModelIsAsked() {
+        device.blankReads = 2;
+        model.say(tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        // No vision call was spent discovering that the screen was blank.
+        assertEquals(2, model.seen.size());
+        String first = model.seen.get(0).get(0).text();
+        assertFalse(first.contains("probably still loading"), first);
+        assertTrue(first.contains("text=\"Next\""), first);
+    }
+
+    // ---- what each call costs ------------------------------------------------------------
+
+    @Test
+    void eachCallCarriesOnlyTheScreenInFrontOfTheModel() {
+        // Resending the conversation meant one screenshot per past turn on every turn: a cost
+        // that grows with the square of the run. Each call is now one message, one image.
+        model.say(tapNext(), scroll("DOWN"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertEquals(3, model.seen.size());
+        for (var call : model.seen) {
+            assertEquals(1, call.size(), "one message per call, not the whole conversation");
+            assertEquals(BifrostClient.Role.USER, call.get(0).role());
+            assertTrue(call.get(0).hasImage(), "the current screen still goes with it");
+        }
+        // Nothing the model needs was lost: the history is in the prompt, in words.
+        String third = model.seen.get(2).get(0).text();
+        assertTrue(third.contains("Done so far"), third);
+        assertTrue(third.contains("step 1"), third);
+        assertTrue(third.contains("look further"), third);
+    }
+
+    private static String utility(String method, String args) {
+        return "{\"action\":\"UTILITY\",\"method\":\"" + method + "\",\"args\":" + args
+                + ",\"reasoning\":\"use the repo helper\"}";
+    }
+
+    @Test
+    void aHelperIsCalledWithTheWordsOfAnElementNotOnScreenYet() {
+        model.say(utility("SCROLL_DOWN_UNTIL_VISIBLE", "{\"element\":\"Gold SIP\"}"), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        assertEquals(1, recorder.steps.size());
+        RecordedStep step = recorder.steps.get(0);
+        assertEquals(RecordedStep.ActionType.UTILITY_CALL, step.getActionType());
+        assertEquals("SCROLL_DOWN_UNTIL_VISIBLE", step.getUtilityMethodKind());
+        UtilityArgs.ElementTarget target = step.getUtilityArgs().elementsFor("element").get(0);
+        assertEquals("goldSIP", target.getFieldName(), "named from the words, by NameUtils' own rules");
+        // The same candidates the dashboard's "describe it" box builds, best first.
+        assertEquals("//*[@text=\"Gold SIP\"]", target.getCandidateLocators().get(0).getValue());
+        assertTrue(target.getCandidateLocators().size() > 1, "every way the words might match is tried");
+    }
+
+    @Test
+    void anOnScreenArgumentIsResolvedFromWhereThatElementIs() {
+        // #2 is the Next button at [40,100][1040,220].
+        model.say(utility("HOLD_AND_DRAG", "{\"element\":2}"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertEquals(List.of("540,160"), recorder.resolvedAt, "resolved at the element's centre, as a tap is");
+        UtilityArgs.ElementTarget target = recorder.utilityArgs.get(0).elementsFor("element").get(0);
+        assertEquals("next", target.getFieldName(), "named from what is on the element");
+        assertEquals("com.jar.app:id/next", target.getCandidateLocators().get(0).getValue());
+    }
+
+    @Test
+    void aHelperThatFindsItsTargetWithoutMovingTheScreenHasNotStalled() {
+        // Scrolling to something already on screen moves nothing, and that is success. Three
+        // of these in a row would otherwise read as a frozen device.
+        recorder.utilityMovesNothing = true;
+        model.say(utility("SCROLL_DOWN_UNTIL_VISIBLE", "{\"element\":\"Gold SIP\"}"),
+                utility("SCROLL_DOWN_UNTIL_VISIBLE", "{\"element\":\"Daily Savings\"}"),
+                utility("WAIT_FOR_VISIBILITY", "{\"element\":2}"),
+                DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        assertEquals(3, recorder.steps.size());
+        for (var call : model.seen.subList(1, model.seen.size())) {
+            assertFalse(call.get(0).text().contains("did not change"), call.get(0).text());
+        }
+    }
+
+    @Test
+    void aHelperThatCannotDoItIsToldToTheModelAndRecordsNothing() {
+        recorder.utilityFailure = "Not found after 6 downward scrolls";
+        model.say(utility("SCROLL_DOWN_UNTIL_VISIBLE", "{\"element\":\"Gold SIP\"}"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertTrue(recorder.steps.isEmpty(), "a helper that failed leaves no step behind");
+        String second = model.seen.get(1).get(0).text();
+        assertTrue(second.contains("SCROLL_DOWN_UNTIL_VISIBLE did not work: Not found after 6 downward scrolls"), second);
+    }
+
+    @Test
+    void theModelIsToldWhichHelpersItMayCallAndHowToNameTheirArguments() {
+        model.say(DONE);
+
+        runner().run(testCase, settings);
+
+        String system = model.systemContext;
+        assertTrue(system.contains("- SCROLL_DOWN_UNTIL_VISIBLE(element: \"visible text\")"), system);
+        assertTrue(system.contains("- HOLD_AND_DRAG(element: #id)"), system);
+        assertTrue(system.contains("- RETURN_TO_HOME()"), system);
+        assertTrue(system.contains("- SWITCH_TO_WEBVIEW()"), system);
+        // Nothing this tool cannot do on its own, and nothing that would end the run.
+        assertFalse(system.contains("COMPLETE_PHONEPE_PAYMENT"), system);
+        assertFalse(system.contains("CLOSE_APP"), system);
+    }
+
+    @Test
+    void theSameHelperOnTheSameTargetThreeTimesIsALoop() {
+        model.say(utility("HOLD_AND_DRAG", "{\"element\":2}"),
+                utility("HOLD_AND_DRAG", "{\"element\":2}"),
+                utility("HOLD_AND_DRAG", "{\"element\":2}"),
+                DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.LOOPING, report.outcome());
+        assertTrue(report.reason().contains("UTILITY:HOLD_AND_DRAG"), report.reason());
+    }
+
+    // --- expected results ---------------------------------------------------------------
+
+    /** Step 1 taps Next; step 2 expects the Next button to read "Next". */
+    private final RunnerTestCase withExpectation = new RunnerTestCase("Next Flow", List.of(),
+            List.of("Tap Next", "Look at the button"), List.of("", "The button reads Next"));
+
+    private static String check(String kind, String expected, Integer step) {
+        return "{\"action\":\"ASSERT\",\"nodeId\":2,\"label\":\"next cta\",\"assertKind\":\"" + kind + "\""
+                + (expected == null ? "" : ",\"expected\":\"" + expected + "\"")
+                + (step == null ? "" : ",\"testCaseStep\":" + step)
+                + ",\"reasoning\":\"check it\"}";
+    }
+
+    @Test
+    void doneIsRefusedUntilEveryExpectedResultIsChecked() {
+        model.say(tapNext(), DONE, check("TEXT_EQUALS", "Next", 2), DONE);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        assertTrue(report.reason().contains("the expected result was checked on screen"), report.reason());
+        String afterRefusal = model.seen.get(2).get(0).text();
+        assertTrue(afterRefusal.contains("Not done: step 2 expects \"The button reads Next\""), afterRefusal);
+        String afterCheck = model.seen.get(3).get(0).text();
+        assertTrue(afterCheck.contains("Expected: The button reads Next  [checked]"), afterCheck);
+    }
+
+    /**
+     * Case C1 on the phone: expected 'The "Instant Save" header is visible', the app shows
+     * "INSTANT SAVING", and the run passed. A check on an element that does not show the
+     * quoted copy no longer counts; the model is told what the element really says.
+     */
+    @Test
+    void aCheckOnAnElementThatDoesNotShowTheQuotedCopyIsRefused() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"Continue\" button is visible"));
+        String fail = "{\"action\":\"FAIL\",\"testCaseStep\":2,\"reasoning\":\"there is no Continue button\"}";
+        model.say(tapNext(), check("VISIBLE", null, 2), DONE, fail);
+
+        var report = runner().run(quoted, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome(), report.reason());
+        String feedback = model.seen.get(2).get(0).text();
+        assertTrue(feedback.contains("Step 2 expects \"Continue\" on screen, and #2 reads \"Next\""), feedback);
+        String afterDone = model.seen.get(3).get(0).text();
+        assertTrue(afterDone.contains("Not done: step 2"), "the refused check did not count: " + afterDone);
+    }
+
+    /** C1 again: the header is there and says nearly the same thing, so the case carries on and passes softly. */
+    @Test
+    void aCopyDifferenceIsASoftFailureNotAFail() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"Next Step\" button is visible"));
+        model.say(tapNext(), check("VISIBLE", null, 2), DONE);
+
+        var report = runner().run(quoted, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        assertEquals(List.of("step 2: expected \"Next Step\", the screen shows \"Next\""), report.softFailures());
+        assertTrue(report.reason().contains("Copy differs from the test case"), report.reason());
+        assertTrue(model.seen.get(2).get(0).text().contains("soft failure"), "the model is told and carries on");
+    }
+
+    @Test
+    void softFailuresDoNotLeakIntoTheNextRun() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"Next Step\" button is visible"));
+        model.say(tapNext(), check("VISIBLE", null, 2), DONE, tapNext(), DONE);
+        AutonomousRunner runner = runner();
+        runner.run(quoted, settings);
+
+        var second = runner.run(testCase, settings);
+
+        assertEquals(List.of(), second.softFailures());
+    }
+
+    @Test
+    void quotedCopyMatchesWhateverTheCapitals() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"NEXT\" button is visible"));
+        model.say(tapNext(), check("VISIBLE", null, 2), DONE);
+
+        var report = runner().run(quoted, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+    }
+
+    @Test
+    void aCheckWithoutAStepNumberDoesNotCountForAnExpectation() {
+        model.say(tapNext(), check("VISIBLE", null, null), DONE, DONE, DONE);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, report.outcome(), "never verified, so never passed");
+        assertTrue(report.reason().contains("without checking what it expects"), report.reason());
+    }
+
+    @Test
+    void aCaseWithNoExpectationsFinishesAsBefore() {
+        model.say(tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        assertEquals("done", report.reason(), "nothing about checks when there were none to make");
+    }
+
+    @Test
+    void aTextCheckThatDoesNotHoldIsRefusedWithWhatTheScreenSays() {
+        model.say(tapNext(), check("TEXT_EQUALS", "Continue", 2), DONE);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertNotEquals(AutonomousRunner.Outcome.DONE, report.outcome(),
+                "a refused check verified nothing, so the case cannot pass on it");
+        assertTrue(recorder.steps.stream().noneMatch(st -> st.getAssertion() != null),
+                "a check that is false on screen would only fail later, in CI");
+        String feedback = model.seen.get(2).get(0).text();
+        assertTrue(feedback.contains("#2 reads \"Next\", so that check does not hold"), feedback);
+    }
+
+    @Test
+    void textIsComparedExactlyAsTheGeneratedTestWill() {
+        // getText() equality is case-sensitive; "next" passing here would fail in CI.
+        model.say(tapNext(), check("TEXT_EQUALS", "next", 2), check("TEXT_CONTAINS", "ex", 2), DONE);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        String afterWrongCase = model.seen.get(2).get(0).text();
+        assertTrue(afterWrongCase.contains("#2 reads \"Next\", so that check does not hold (it must match exactly)"),
+                afterWrongCase);
+        assertEquals("ex", recorder.steps.get(0).getAssertion().getExpected(), "only the check that held");
+    }
+
+    @Test
+    void failIsTheAppBeingWrongNotTheRunGettingLost() {
+        model.say(tapNext(), "{\"action\":\"FAIL\",\"testCaseStep\":2,"
+                + "\"reasoning\":\"expected the button to read Next, it reads Retry\"}");
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome());
+        assertFalse(report.isSuccess());
+        assertEquals("Step 2: expected the button to read Next, it reads Retry", report.reason());
+    }
+
+    @Test
+    void preconditionsAndExpectationsAreInEveryPrompt() {
+        RunnerTestCase given = new RunnerTestCase("Next Flow", List.of("Logged in with a gold balance"),
+                List.of("Tap Next"), List.of("The amount field is shown"));
+        model.say(DONE);
+
+        runner().run(given, settings);
+
+        String first = model.seen.get(0).get(0).text();
+        assertTrue(first.contains("- Logged in with a gold balance"), first);
+        assertTrue(first.contains("   Expected: The amount field is shown\n"), first);
+        assertTrue(model.systemContext.contains("FAIL"), "the model is told FAIL exists");
+    }
+
+    // --- inside a WebView ---------------------------------------------------------------
+
+    private static final String INTO_WEB = utility("SWITCH_TO_WEBVIEW", "{}");
+
+    private static String tapWeb(int id) {
+        return "{\"action\":\"TAP\",\"nodeId\":" + id + ",\"label\":\"one time buy\",\"reasoning\":\"buy\"}";
+    }
+
+    @Test
+    void aNativeScreenWithAWebViewSaysHowToGetInside() {
+        device.showsWebView = true;
+        model.say(DONE);
+
+        runner().run(testCase, settings);
+
+        String first = model.seen.get(0).get(0).text();
+        assertTrue(first.contains("[webview]"), first);
+        assertTrue(first.contains("call UTILITY SWITCH_TO_WEBVIEW first"), first);
+    }
+
+    @Test
+    void insideTheWebViewThePageIsListedAndTappedByItsHtmlId() {
+        model.say(INTO_WEB, tapWeb(1), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        String inside = model.seen.get(1).get(0).text();
+        assertTrue(inside.contains("You are inside the app's WebView"), inside);
+        assertTrue(inside.contains("#1 [tappable] button id=homescreen-one-time-buy-button text=\"Buy once\""), inside);
+
+        var locators = recorder.webTaps.get(0);
+        assertEquals(CandidateLocator.Strategy.WEB_ID, locators.get(0).getStrategy());
+        assertEquals("homescreen-one-time-buy-button", locators.get(0).getValue());
+        assertEquals("//button[normalize-space()=\"Buy once\"]", locators.get(1).getValue());
+    }
+
+    @Test
+    void aFinishedCaseEndsBackInTheNativeAppAndSaysSoInTheFlow() {
+        model.say(INTO_WEB, tapWeb(1), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertFalse(device.web, "the next case and home recovery need the native app");
+        var kinds = recorder.steps.stream().map(RecordedStep::getUtilityMethodKind).toList();
+        assertEquals("SWITCH_TO_WEBVIEW", kinds.get(0));
+        assertEquals("SWITCH_TO_NATIVE", kinds.get(kinds.size() - 1),
+                "the generated test leaves the driver where it found it");
+        assertEquals(3, report.stepsRecorded());
+    }
+
+    @Test
+    void aCaseThatStopsInsideTheWebViewLeavesItWithoutRecordingTheSwitch() {
+        model.say(INTO_WEB, "{\"action\":\"STUCK\",\"reasoning\":\"lost\"}");
+
+        runner().run(testCase, settings);
+
+        assertFalse(device.web);
+        assertEquals(List.of("SWITCH_TO_WEBVIEW"),
+                recorder.steps.stream().map(RecordedStep::getUtilityMethodKind).toList());
+    }
+
+    @Test
+    void typingAndCheckingUseTheWebLocatorsToo() {
+        model.say(INTO_WEB,
+                "{\"action\":\"INPUT\",\"nodeId\":2,\"label\":\"amount\",\"value\":\"500\",\"reasoning\":\"type\"}",
+                "{\"action\":\"ASSERT\",\"nodeId\":1,\"assertKind\":\"TEXT_EQUALS\",\"expected\":\"Buy once\",\"reasoning\":\"c\"}",
+                DONE);
+
+        runner().run(testCase, settings);
+
+        RecordedStep input = recorder.steps.get(1);
+        assertEquals("500", input.getInputValue());
+        assertEquals("[data-testid=\"amount\"]", input.getCandidateLocators().get(0).getValue(),
+                "no text locator for a field: what is typed in it is not what identifies it");
+        RecordedStep check = recorder.steps.get(2);
+        assertEquals("Buy once", check.getAssertion().getExpected());
+        assertEquals("homescreen-one-time-buy-button", check.getCandidateLocators().get(0).getValue());
+    }
+
+    @Test
+    void scrollingAWebPageIsDoneButNotRecorded() {
+        model.say(INTO_WEB, scroll("DOWN"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertEquals(1, device.webScrolls);
+        assertTrue(recorder.steps.stream().noneMatch(st -> st.getActionType() == RecordedStep.ActionType.SCROLL_DOWN));
+        assertTrue(model.seen.get(2).get(0).text().contains("Inside a WebView this is not recorded"));
+    }
+
+    @Test
+    void nativeHelpersAreRefusedInsideTheWebView() {
+        model.say(INTO_WEB, utility("HOLD_AND_DRAG", "{\"element\":1}"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertTrue(model.seen.get(2).get(0).text().contains("the only helper that applies is SWITCH_TO_NATIVE"));
+    }
+
+    @Test
+    void aWebViewThatCannotBeReadDropsBackToTheNativeApp() {
+        device.webBreaks = true;
+        model.say(INTO_WEB, DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertFalse(device.web);
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        String after = model.seen.get(1).get(0).text();
+        assertFalse(after.contains("You are inside the app's WebView"), after);
+        assertTrue(after.contains("id=next"), "the native screen is what the model sees again");
+    }
+
+    @Test
+    void switchingBackOutWhenAlreadyNativeIsRefused() {
+        model.say(utility("SWITCH_TO_NATIVE", "{}"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertTrue(recorder.steps.isEmpty());
+        assertTrue(model.seen.get(1).get(0).text().contains("already in the native app"));
+    }
+
+    // --- staging payment mock -------------------------------------------------------------
+
+    private RunnerTestCase paying() {
+        return new RunnerTestCase("Buy Gold", List.of(), List.of("Tap Buy Now"), List.of(""),
+                new RunnerTestCase.PaymentMock("SUCCESS", "FAILED"));
+    }
+
+    // --- home to home ----------------------------------------------------------------------
+
+    private List<String> kinds() {
+        return recorder.steps.stream().map(st -> st.getUtilityMethodKind() == null
+                ? st.getActionType().name() : st.getUtilityMethodKind()).toList();
+    }
+
+    @Test
+    void aCaseIsRecordedBetweenTwoTripsHome() {
+        settings.setHomeToHome(true);
+        model.say(tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        List<String> kinds = kinds();
+        assertEquals("RETURN_TO_HOME", kinds.get(0), "proves where it started: " + kinds);
+        assertEquals("RETURN_TO_HOME", kinds.get(kinds.size() - 1), "and goes back there: " + kinds);
+        assertEquals(3, report.stepsRecorded());
+    }
+
+    @Test
+    void aCaseThatIsNotOnTheHomeFeedDoesNotStart() {
+        settings.setHomeToHome(true);
+        recorder.homeCallsThatWork = 0;
+        model.say(tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, report.outcome());
+        assertTrue(report.reason().startsWith("Not run: the case must start on the home feed"), report.reason());
+        assertTrue(model.seen.isEmpty(), "the model was never asked");
+        assertTrue(device.taps.stream().noneMatch(t -> t.startsWith("next")), "nothing was tapped");
+    }
+
+    @Test
+    void aCaseThatCannotGetBackHomeHasNotPassed() {
+        settings.setHomeToHome(true);
+        recorder.homeCallsThatWork = 1;
+        model.say(tapNext(), DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, report.outcome());
+        assertTrue(report.reason().contains("must end on the home feed"), report.reason());
+    }
+
+    @Test
+    void aFailedCaseStillGoesHomeAndKeepsItsFailure() {
+        settings.setHomeToHome(true);
+        model.say(tapNext(), "{\"action\":\"FAIL\",\"testCaseStep\":1,\"reasoning\":\"wrong screen\"}");
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome());
+        assertEquals("RETURN_TO_HOME", kinds().get(kinds().size() - 1));
+    }
+
+    @Test
+    void homeIsOnByDefault() {
+        assertTrue(new AutonomousRunner.Settings().isHomeToHome());
+    }
+
+    @Test
+    void thePaymentMockIsSetAndRecordedBeforeTheFirstTurn() {
+        model.say(DONE);
+
+        var report = runner().run(paying(), settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        assertEquals("CHANGE_PAYMENT_STATUS", recorder.steps.get(0).getUtilityMethodKind(),
+                "the generated test sets it too");
+        assertEquals("SUCCESS", recorder.utilityArgs.get(0).scalarFor("autoPayStatus"));
+        assertEquals("FAILED", recorder.utilityArgs.get(0).scalarFor("manualPayStatus"));
+        String first = model.seen.get(0).get(0).text();
+        assertTrue(first.contains("Payments are mocked for this case (autopay SUCCESS, manual pay FAILED)"), first);
+        assertTrue(report.stepsRecorded() >= 1);
+    }
+
+    @Test
+    void aMockThatCouldNotBeSetStopsTheCaseBeforeAnyTap() {
+        recorder.utilityFailure = "Payment Mocking was not on screen";
+        model.say(tapWeb(1));
+
+        var report = runner().run(paying(), settings);
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, report.outcome());
+        assertTrue(report.reason().contains("Could not set the payment mock"), report.reason());
+        assertTrue(model.seen.isEmpty(), "the model is never asked, so nothing is tapped");
+    }
+
+    @Test
+    void aCaseWithoutAMockSetsNothing() {
+        model.say(DONE);
+
+        runner().run(testCase, settings);
+
+        assertTrue(recorder.steps.stream().noneMatch(st -> "CHANGE_PAYMENT_STATUS".equals(st.getUtilityMethodKind())));
+        assertFalse(model.seen.get(0).get(0).text().contains("Payments are mocked"));
     }
 }

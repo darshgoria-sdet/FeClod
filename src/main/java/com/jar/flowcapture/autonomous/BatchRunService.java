@@ -1,6 +1,5 @@
 package com.jar.flowcapture.autonomous;
 
-import com.jar.flowcapture.appium.AppiumSessionService;
 import com.jar.flowcapture.capture.FlowSession;
 import com.jar.flowcapture.capture.RecordedFlow;
 import com.jar.flowcapture.codegen.TargetArea;
@@ -24,9 +23,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * this whole thing exists to remove.
  *
  * Each case gets its own flow, because each becomes its own generated test class. Between
- * cases the app is restarted: the drafted cases all begin "open the X tab from the home
- * screen", and a case that starts wherever the last one happened to stop would fail for
- * reasons that have nothing to do with the feature.
+ * cases the app is brought back to its home screen, and that is checked rather than assumed
+ * (see {@link HomeScreen}): the drafted cases all begin "open the X tab from the home screen",
+ * and a case that starts wherever the last one happened to stop would fail for reasons that
+ * have nothing to do with the feature. A case that cannot be put on the home screen is
+ * skipped and says why, rather than run and reported as a failure of the feature.
  *
  * Finished flows go to the library rather than to the repo. Writing six generated test classes
  * into somebody's automation repo unasked is not a batch run, it is a mess to clean up.
@@ -35,19 +36,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Service
 public class BatchRunService {
 
-    /**
-     * Long enough for a cold start and a session restore on a real device.
-     *
-     * Fields rather than constants so a test can turn them down: waiting twenty real seconds
-     * per restart would make the batch tests slow enough that nobody runs them.
-     */
-    long settleTimeoutMs = 20_000;
-    long settlePollMs = 1_000;
-
     private final AutonomousRunner runner;
     private final FlowSession flowSession;
     private final FlowLibraryService library;
-    private final AppiumSessionService appium;
+    private final HomeScreen homeScreen;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "autonomous-batch");
@@ -59,15 +51,23 @@ public class BatchRunService {
     private volatile AtomicBoolean stopFlag;
 
     public BatchRunService(AutonomousRunner runner, FlowSession flowSession,
-                           FlowLibraryService library, AppiumSessionService appium) {
+                           FlowLibraryService library, HomeScreen homeScreen) {
         this.runner = runner;
         this.flowSession = flowSession;
         this.library = library;
-        this.appium = appium;
+        this.homeScreen = homeScreen;
     }
 
-    /** @param report null while this case is still running or was never reached */
-    public record CaseResult(String name, String state, AutonomousRunner.RunReport report) {
+    /**
+     * @param report null while this case is still running or was never reached
+     * @param note   where the case started, when that is worth knowing: not checked, reached
+     *               only after back presses, or — for a skipped case — why it was not run
+     */
+    public record CaseResult(String name, String state, AutonomousRunner.RunReport report, String note) {
+        public CaseResult(String name, String state, AutonomousRunner.RunReport report) {
+            this(name, state, report, null);
+        }
+
         public static final String WAITING = "waiting";
         public static final String RUNNING = "running";
         public static final String FINISHED = "finished";
@@ -113,13 +113,25 @@ public class BatchRunService {
                 break;
             }
 
-            // Not before the first case: the phone is wherever the person left it, and
-            // restarting the app under them is a surprise. From the second case on, the
-            // previous case left the app somewhere arbitrary and a reset is the only way the
-            // next one starts where its steps assume.
-            if (i > 0) restartApp();
+            // Strict: every case starts on the home feed, the first included. The first is only
+            // looked at when it is already there — no restart under the person who just set
+            // the phone up — and brought back like any other when it is not.
+            HomeScreen.Arrival arrival = i == 0 ? homeScreen.check() : homeScreen.returnTo();
+            if (i == 0 && arrival.status() != HomeScreen.Status.AT_HOME) arrival = homeScreen.returnTo();
+            if (arrival.status() != HomeScreen.Status.AT_HOME) {
+                results.set(i, new CaseResult(testCase.name(), CaseResult.SKIPPED, null, arrival.note()));
+                publish(results, List.of(), startedAt, false);
+                // The next case tries again from scratch: whatever stopped this one (a dialog,
+                // a slow start) may well have cleared by then.
+                continue;
+            }
+            String note = arrival.note();
+            if (stop.get()) {
+                markRemainingSkipped(results, i, startedAt);
+                break;
+            }
 
-            results.set(i, new CaseResult(testCase.name(), CaseResult.RUNNING, null));
+            results.set(i, new CaseResult(testCase.name(), CaseResult.RUNNING, null, note));
             publish(results, List.of(), startedAt, false);
 
             RecordedFlow flow = flowSession.startNewFlow(testCase.name());
@@ -139,10 +151,11 @@ public class BatchRunService {
                         "The case stopped unexpectedly: " + e.getMessage(), List.copyOf(live), 0);
             }
 
-            results.set(i, new CaseResult(testCase.name(), CaseResult.FINISHED, report));
+            results.set(i, new CaseResult(testCase.name(), CaseResult.FINISHED, report, note));
             archive();
             publish(results, List.copyOf(live), startedAt, false);
         }
+        leaveOnHome(stop);
         publish(results, List.of(), startedAt, true);
         log.info("Batch finished: {} of {} case(s) passed", batch.passed(), results.size());
     }
@@ -161,50 +174,14 @@ public class BatchRunService {
         publish(results, List.of(), startedAt, true);
     }
 
-    private void restartApp() {
+    /** Cases end on the home feed, and so does the batch: the phone is left where the next run expects it. */
+    private void leaveOnHome(AtomicBoolean stop) {
+        if (stop.get()) return;
         try {
-            appium.closeApp();
-            appium.openApp();
-            waitForAppToSettle();
+            if (homeScreen.check().status() != HomeScreen.Status.AT_HOME) homeScreen.returnTo();
         } catch (Exception e) {
-            // Worth saying but not worth stopping for: the next case will fail its first step
-            // and report that honestly, which is more informative than aborting the batch.
-            log.warn("Could not restart the app between cases: {}", e.getMessage());
+            log.warn("Could not leave the phone on the home feed: {}", e.getMessage());
         }
-    }
-
-    /**
-     * Waits for the restarted app to stop changing before the next case looks at it.
-     *
-     * Found by running a batch for real: a freshly opened app spends several seconds on a
-     * splash and a session-restore spinner, and the agent — correctly — refuses to act on a
-     * screen it cannot read, so every case after the first reported STUCK on a loading state.
-     * The app was fine; it just had not finished starting.
-     *
-     * Settled means two reads in a row that match, which catches the common case of a screen
-     * still animating. The timeout is deliberately generous and the fallback is to carry on
-     * anyway: a slow start is a reason to wait longer, not to abandon the batch.
-     */
-    private void waitForAppToSettle() {
-        String previous = null;
-        long deadline = System.currentTimeMillis() + settleTimeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                Thread.sleep(settlePollMs);
-                String now = appium.capturePageSource();
-                if (now != null && now.equals(previous)) return;
-                previous = now;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (Exception e) {
-                // Still starting, most likely. Keep waiting rather than reading this as
-                // the device being gone.
-                log.debug("Page source unavailable while the app settles: {}", e.getMessage());
-            }
-        }
-        log.warn("The app was still changing {}ms after restart — starting the next case anyway",
-                settleTimeoutMs);
     }
 
     /** Keeps the finished flow, since the next case is about to replace the current one. */

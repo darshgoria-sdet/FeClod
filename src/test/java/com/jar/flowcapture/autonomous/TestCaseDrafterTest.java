@@ -175,4 +175,37 @@ class TestCaseDrafterTest {
         assertTrue(model.sawSystem.contains(String.valueOf(TestCaseDrafter.MAX_CASES)));
         assertTrue(model.sawSystem.contains("nothingToTest"));
     }
+
+    @Test
+    void stepsCarryTheirExpectedResultsAndCasesTheirPreconditions() {
+        model.reply = """
+                {"cases": [
+                  {"name": "RewardsCoinCollect",
+                   "preconditions": ["Logged in with an uncollected coin", " "],
+                   "steps": [
+                     {"action": "Open the Rewards tab", "expected": "The Rewards header is visible"},
+                     {"action": "Swipe the coin"},
+                     {"action": "  ", "expected": "dropped with its blank step"},
+                     "Tap Collect"
+                   ]}
+                ]}""";
+
+        var draft = draftOk("ticket").get(0);
+
+        assertEquals(List.of("Logged in with an uncollected coin"), draft.preconditions());
+        assertEquals(List.of("Open the Rewards tab", "Swipe the coin", "Tap Collect"), draft.steps());
+        assertEquals(List.of("The Rewards header is visible", "", ""), draft.expected());
+        assertEquals(List.of(1), draft.toTestCase().stepsWithExpectations());
+    }
+
+    @Test
+    void theDrafterIsToldExpectedResultsAreRealChecks() {
+        model.reply = "{\"cases\": [{\"name\": \"A\", \"steps\": [\"Open the app\"]}]}";
+
+        draftOk("ticket");
+
+        assertTrue(model.sawSystem.contains("\"expected\""), model.sawSystem);
+        assertTrue(model.sawSystem.contains("\"preconditions\""), model.sawSystem);
+        assertTrue(model.sawSystem.contains("do not invent one"), model.sawSystem);
+    }
 }

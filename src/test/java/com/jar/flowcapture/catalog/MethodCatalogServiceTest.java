@@ -38,12 +38,25 @@ class MethodCatalogServiceTest {
     @Test
     void paymentSimulatorMethodsAreFlaggedManual() {
         for (ReusableMethod.Kind kind : List.of(ReusableMethod.Kind.COMPLETE_PHONEPE_PAYMENT,
-                ReusableMethod.Kind.GO_TO_HOME, ReusableMethod.Kind.CHANGE_PAYMENT_STATUS)) {
+                ReusableMethod.Kind.GO_TO_HOME)) {
             ReusableMethod method = service.byKind(kind.name()).orElseThrow();
             assertTrue(method.isManualOnDevice(), kind + " must be flagged manualOnDevice");
             assertTrue(method.isInstanceMethod(),
                     kind + " is an instance method in the target repo — calling it statically would not compile");
         }
+    }
+
+    /**
+     * The staging payment mock is the exception: the studio drives Dev Tools itself, so a
+     * recorded or replayed call really sets it. Flagged manual, recording would skip it and the
+     * next tap on Buy Now would be a real payment attempt.
+     */
+    @Test
+    void thePaymentMockIsRunOnTheDeviceAndStillCalledAsAnInstanceMethod() {
+        ReusableMethod method = service.byKind(ReusableMethod.Kind.CHANGE_PAYMENT_STATUS.name()).orElseThrow();
+        assertFalse(method.isManualOnDevice());
+        assertTrue(method.isInstanceMethod());
+        assertEquals("actionUtils.changePaymentStatus", method.getFullyQualifiedCall());
     }
 
     /**

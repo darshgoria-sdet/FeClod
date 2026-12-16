@@ -26,6 +26,9 @@ public final class LocatorBy {
             case EXACT_TEXT_XPATH, CLASS_NAME_XPATH, INDEXED_UNDER_ANCHOR -> By.xpath(locator.getValue());
             case TEXT_CONTAINS_UIAUTOMATOR -> AppiumBy.androidUIAutomator(locator.getValue());
             case INDEX_BASED -> null;
+            case WEB_ID -> By.id(locator.getValue());
+            case WEB_CSS -> By.cssSelector(locator.getValue());
+            case WEB_XPATH -> By.xpath(locator.getValue());
         };
     }
 

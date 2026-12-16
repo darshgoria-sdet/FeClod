@@ -62,6 +62,10 @@ public class LocatorsClassGenerator {
         sb.append("import io.appium.java_client.pagefactory.AppiumFieldDecorator;\n");
         sb.append("import lombok.Getter;\n");
         sb.append("import org.openqa.selenium.WebElement;\n");
+        // Only when there is a web element: an unused import is the first thing review flags.
+        boolean anyWeb = fieldsByName.values().stream()
+                .anyMatch(c -> c != null && !c.isEmpty() && c.get(0).getStrategy().isWeb());
+        if (anyWeb) sb.append("import org.openqa.selenium.support.FindBy;\n");
         sb.append("import org.openqa.selenium.support.PageFactory;\n\n");
         sb.append("@Getter\n");
         sb.append("public class ").append(className).append(" {\n");
@@ -114,6 +118,13 @@ public class LocatorsClassGenerator {
             case TEXT_CONTAINS_UIAUTOMATOR, INDEX_BASED ->
                     "    @AndroidFindBy(uiAutomator = \"%s\")\n".formatted(value);
             case CLASS_NAME_XPATH, INDEXED_UNDER_ANCHOR -> "    @AndroidFindBy(xpath = \"%s\")\n".formatted(value);
+            // Found in the WEBVIEW context, written as the repo writes its web locators
+            // (locaters/webLocators/silverHomeScreen): plain Selenium @FindBy on a WebElement.
+            // AppiumFieldDecorator falls back to @FindBy for a field with no Android annotation,
+            // so both kinds live in one class and each resolves in whichever context is current.
+            case WEB_ID -> "    @FindBy(id = \"%s\")\n".formatted(value);
+            case WEB_CSS -> "    @FindBy(css = \"%s\")\n".formatted(value);
+            case WEB_XPATH -> "    @FindBy(xpath = \"%s\")\n".formatted(value);
         };
     }
 }

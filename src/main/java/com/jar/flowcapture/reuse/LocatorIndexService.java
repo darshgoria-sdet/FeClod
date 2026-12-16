@@ -31,6 +31,14 @@ public class LocatorIndexService {
     private static final Pattern ANNOTATION = Pattern.compile(
             "@Android(?:FindBy|By)\\s*\\(\\s*(xpath|uiAutomator|id|accessibility)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
 
+    /**
+     * Captures Selenium {@code @FindBy(<attr> = "<value>")}, which the repo uses for elements
+     * inside its WebViews (locaters/webLocators). The negative lookbehind keeps it from also
+     * matching the tail of {@code @AndroidFindBy}.
+     */
+    private static final Pattern WEB_ANNOTATION = Pattern.compile(
+            "(?<!Android)@FindBy\\s*\\(\\s*(id|css|xpath)\\s*=\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+
     /** The WebElement field an annotation decorates — always the next field declared after it. */
     private static final Pattern FIELD = Pattern.compile(
             "(?:WebElement|List<WebElement>)\\s+(\\w+)\\s*;");
@@ -136,20 +144,30 @@ public class LocatorIndexService {
         String packageName = pkg.find() ? pkg.group(1) : "";
 
         int count = 0;
-        Matcher m = ANNOTATION.matcher(source);
-        while (m.find()) {
+        List<Object[]> found = new ArrayList<>();
+        Matcher native_ = ANNOTATION.matcher(source);
+        while (native_.find()) {
+            found.add(new Object[]{native_.end(), strategyFor(native_.group(1), native_.group(2)), native_.group(2)});
+        }
+        Matcher web = WEB_ANNOTATION.matcher(source);
+        while (web.find()) {
+            found.add(new Object[]{web.end(), webStrategyFor(web.group(1)), web.group(2)});
+        }
+        for (Object[] annotation : found) {
+            int end = (Integer) annotation[0];
+            CandidateLocator.Strategy strategy = (CandidateLocator.Strategy) annotation[1];
+            String value = (String) annotation[2];
             count++;
-            CandidateLocator.Strategy strategy = strategyFor(m.group(1), m.group(2));
 
             Matcher fieldMatcher = FIELD.matcher(source);
-            String fieldName = fieldMatcher.find(m.end()) ? fieldMatcher.group(1) : null;
+            String fieldName = fieldMatcher.find(end) ? fieldMatcher.group(1) : null;
             if (fieldName == null) continue;
 
             ExistingLocatorRef ref = new ExistingLocatorRef();
             ref.setLocatorsClassName(className);
             ref.setLocatorsPackage(packageName);
             ref.setFieldName(fieldName);
-            ref.setLocatorValue(m.group(2));
+            ref.setLocatorValue(value);
             ref.setStrategy(strategy);
             ref.setAlsoDeclaredIn(List.of());
 
@@ -158,9 +176,9 @@ public class LocatorIndexService {
             // against, and the two lookups answer different questions.
             declared.computeIfAbsent(className + "#" + fieldName,
                             k -> new DeclaredLocator(ref, new ArrayList<>()))
-                    .candidates().add(new CandidateLocator(strategy, m.group(2), null));
+                    .candidates().add(new CandidateLocator(strategy, value, null));
 
-            String key = LocatorKey.of(strategy, m.group(2));
+            String key = LocatorKey.of(strategy, value);
             if (key == null) continue; // no stable identity — never suggest reusing it
             index.computeIfAbsent(key, k -> new ArrayList<>()).add(ref);
         }
@@ -212,6 +230,14 @@ public class LocatorIndexService {
                     ? CandidateLocator.Strategy.INDEX_BASED
                     : CandidateLocator.Strategy.TEXT_CONTAINS_UIAUTOMATOR;
             default -> CandidateLocator.Strategy.EXACT_TEXT_XPATH;
+        };
+    }
+
+    private CandidateLocator.Strategy webStrategyFor(String attribute) {
+        return switch (attribute) {
+            case "id" -> CandidateLocator.Strategy.WEB_ID;
+            case "css" -> CandidateLocator.Strategy.WEB_CSS;
+            default -> CandidateLocator.Strategy.WEB_XPATH;
         };
     }
 

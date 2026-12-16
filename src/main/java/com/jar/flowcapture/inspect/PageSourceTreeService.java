@@ -184,6 +184,8 @@ public class PageSourceTreeService {
                 case CLASS_NAME_XPATH, INDEXED_UNDER_ANCHOR ->
                         LocatorRanker.countByXPath(rootElement, candidate.getValue());
                 case INDEX_BASED -> 0;   // carries a placeholder index; nothing to count
+                // Web locators address HTML, which a native page source does not contain.
+                case WEB_ID, WEB_CSS, WEB_XPATH -> 0;
             };
         }
 

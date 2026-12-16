@@ -71,6 +71,14 @@
             <version>2.0.0</version>
         </dependency>
 
+        <!-- Reads uploaded PRDs: page text, and a picture of pages that are mostly images
+             (mock-ups, flow diagrams), which text extraction alone would lose. -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <version>3.0.3</version>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

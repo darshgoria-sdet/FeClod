@@ -68,6 +68,12 @@ public class AppiumSessionService {
         // Compose reports much of a screen as not-visible-to-accessibility, so with the driver
         // defaults the tree can be missing most of what is on screen — and the ranker then
         // picks the best of a bad set without ever knowing the good elements existed.
+        if (appiumProps.getChromedriverExecutable() != null && !appiumProps.getChromedriverExecutable().isBlank()) {
+            options.amend("appium:chromedriverExecutable", appiumProps.getChromedriverExecutable());
+        }
+        options.amend("appium:ensureWebviewsHavePages", appiumProps.isEnsureWebviewsHavePages());
+        options.amend("appium:recreateChromeDriverSessions", appiumProps.isRecreateChromeDriverSessions());
+
         appiumProps.getSettings().forEach((key, value) -> {
             options.amend("appium:settings[" + key + "]", value);
             log.info("Appium setting {} = {}", key, value);
@@ -75,6 +81,7 @@ public class AppiumSessionService {
 
         try {
             driver = new AndroidDriver(new URL(appiumProps.getServerUrl()), options);
+            inWebView = false;
             log.info("Appium session started against {}", appiumProps.getServerUrl());
         } catch (MalformedURLException e) {
             throw new IllegalStateException("Invalid Appium server URL: " + appiumProps.getServerUrl(), e);
@@ -88,6 +95,7 @@ public class AppiumSessionService {
             } finally {
                 driver = null;
                 cachedScreenSize = null;
+                inWebView = false;
             }
         }
     }
@@ -235,6 +243,7 @@ public class AppiumSessionService {
         for (String context : contexts) {
             if (context.startsWith("WEBVIEW")) {
                 requireDriver().context(context);
+                inWebView = true;
                 return;
             }
         }
@@ -244,6 +253,36 @@ public class AppiumSessionService {
     /** Switches context back to native, same as WebUtils.switchToNative. */
     public synchronized void switchToNative() {
         requireDriver().context("NATIVE_APP");
+        inWebView = false;
+    }
+
+    /**
+     * Which context the driver is in, as this class last set it.
+     *
+     * Tracked rather than asked: it is consulted on every visibility check, and every switch
+     * goes through the two methods above. A fresh session starts native.
+     */
+    private volatile boolean inWebView;
+
+    public boolean isInWebView() {
+        return inWebView;
+    }
+
+    /**
+     * The visible elements of the WebView's page, as JSON, read by script in the page itself.
+     *
+     * The page source in this context is raw HTML: no layout, so nothing in it says what is on
+     * screen, and it is the kind of document the strict XML reader rightly refuses. The page
+     * knows what it is showing; asking it is both simpler and truer.
+     */
+    public synchronized String webSnapshot() {
+        Object result = requireDriver().executeScript(com.jar.flowcapture.autonomous.WebScreen.SNAPSHOT_SCRIPT);
+        return result == null ? "[]" : result.toString();
+    }
+
+    /** Scrolls the WebView's page by most of a screen; finger swipes are a native-context gesture. */
+    public synchronized void scrollWebPage(boolean down) {
+        requireDriver().executeScript("window.scrollBy(0, (" + (down ? "" : "-") + "window.innerHeight * 0.7));");
     }
 
     // ---------------------------------------------------------------------------
@@ -275,6 +314,9 @@ public class AppiumSessionService {
             var found = requireDriver().findElements(by);
             if (found.isEmpty()) return false;
             WebElement element = found.get(0);
+            // Inside a WebView, locations are page pixels, not screen pixels, and a click
+            // scrolls the element into view by itself — so displayed is the whole answer.
+            if (inWebView) return element.isDisplayed();
             return element.isDisplayed() && isOnScreen(element);
         } catch (WebDriverException e) {
             return false;
@@ -465,10 +507,40 @@ public class AppiumSessionService {
         requireElement(by).click();
     }
 
+    /** An attribute of the first element the locator finds, such as a checkbox's "checked". */
+    public synchronized String attributeOf(By by, String attribute) {
+        return requireElement(by).getAttribute(attribute);
+    }
+
+    /**
+     * Sets a field's text to exactly this, replacing what is there.
+     *
+     * Neither sendKeys nor "mobile: type" can: through UiAutomator2 both ADD to the field, so
+     * typing 5 into the Instant Save amount box (pre-filled with 2000) gave 20005, and clear()
+     * does nothing on that Compose field. "mobile: replaceElementValue" is the driver's own
+     * replace (POST /element/:id/value with replace=true); verified on the phone that 5 then
+     * shows the under-minimum error and 150 clears it.
+     *
+     * @return false when no element matches, so the caller can try another way
+     */
+    public synchronized boolean replaceText(By by, String text) {
+        List<WebElement> found = requireDriver().findElements(by);
+        if (found.isEmpty() || !(found.get(0) instanceof RemoteWebElement element)) return false;
+        requireDriver().executeScript("mobile: replaceElementValue",
+                Map.of("elementId", element.getId(), "text", text == null ? "" : text));
+        return true;
+    }
+
     /** The typing counterpart of clickResolved, for an element already found and vetted. */
     public synchronized void typeIntoResolved(By by, String text) {
         WebElement element = requireElement(by);
         element.click();
+        if (!isInWebView() && element instanceof RemoteWebElement remote) {
+            // Same as the generated test: replace, never add to what the field holds.
+            requireDriver().executeScript("mobile: replaceElementValue",
+                    Map.of("elementId", remote.getId(), "text", text == null ? "" : text));
+            return;
+        }
         element.sendKeys(text == null ? "" : text);
     }
 

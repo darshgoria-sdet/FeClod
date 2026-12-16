@@ -178,10 +178,12 @@ public class MethodCatalogService {
     }
 
     /**
-     * Instance methods here all happen to be manual-on-device: PaymentHelper drives the
-     * PhonePe simulator and ActionUtils.changePaymentStatus drives the app's own Dev Tools
-     * screen, neither of which this tool reproduces. They are still catalogued so the
-     * generated code calls the real method rather than open-coding the flow again.
+     * Instance methods are manual-on-device, except one. PaymentHelper drives the PhonePe
+     * simulator, which this tool does not reproduce; they are still catalogued so the generated
+     * code calls the real method rather than open-coding the flow again.
+     * ActionUtils.changePaymentStatus is the exception: PaymentMockExecutor drives the same Dev
+     * Tools screen with the repo's own DevLocators, so the payment mock is really set when a
+     * case or a replay needs it.
      */
     private static ReusableMethod instanceWithParams(ReusableMethod.Kind kind, String method, String imp,
                                                      String className, String fieldName, String desc,
@@ -189,7 +191,7 @@ public class MethodCatalogService {
         return ReusableMethod.builder().kind(kind).fullyQualifiedCall(fieldName + "." + method)
                 .importStatement(imp).humanDescription(desc).params(params)
                 .instanceMethod(true).instanceClassName(className).instanceFieldName(fieldName)
-                .manualOnDevice(true).build();
+                .manualOnDevice(kind != ReusableMethod.Kind.CHANGE_PAYMENT_STATUS).build();
     }
 
     public List<ReusableMethod> all() {
@@ -224,6 +226,69 @@ public class MethodCatalogService {
             ReusableMethod.Kind.WAIT_FOR_SECONDS,
             ReusableMethod.Kind.WAIT_FOR_VISIBILITY,
             ReusableMethod.Kind.WAIT_FOR_PRESENCE);
+
+    /**
+     * The methods the autopilot may call, with nobody at the phone.
+     *
+     * A curated list rather than the whole catalog, and each exclusion has a reason:
+     * <ul>
+     *   <li>Manual-on-device methods (PhonePe payment, goToHome, changePaymentStatus) — this
+     *       tool cannot perform them, so a model calling one would record a step that never ran.</li>
+     *   <li>OPEN_APP / CLOSE_APP — closing the app is leaving it, which ends a run.</li>
+     *   <li>SCROLL_DOWN / SCROLL_UP / NAVIGATE_BACK — the runner's own SCROLL and BACK already
+     *       record exactly these.</li>
+     *   <li>WAIT_FOR_SECONDS / IMPLICIT_WAIT — the runner waits for the screen itself, and a
+     *       model reaching for a fixed sleep is papering over something it should report.</li>
+     *   <li>Multi-element and scalar methods (waitForAnyVisible, assertDOMLoaded,
+     *       clickAndVerify, tapElement) — ASSERT and TAP cover what they do, and each would need
+     *       argument shapes the decision schema does not carry yet.</li>
+     * </ul>
+     * Every method left takes only element arguments, or none — which is all the schema can say.
+     */
+    public List<ReusableMethod> forAutopilot() {
+        return catalog.stream().filter(m -> AUTOPILOT.contains(m.getKind())).toList();
+    }
+
+    /**
+     * True when an unchanged screen after this method is a normal outcome, not a sign it did
+     * nothing.
+     *
+     * Most of these check their own result and throw when it fails — scrolling to something
+     * finds it or reports that it could not, a wait sees the element or times out — so success
+     * is already proven, and scrolling to something that was on screen all along moves nothing.
+     * Closing a keyboard that was not open is the other case. Judging any of them by whether
+     * the screen moved would call a success a stall.
+     */
+    public boolean canLeaveTheScreenUnchanged(ReusableMethod.Kind kind) {
+        return MAY_LEAVE_SCREEN_UNCHANGED.contains(kind);
+    }
+
+    private static final java.util.Set<ReusableMethod.Kind> AUTOPILOT = java.util.EnumSet.of(
+            ReusableMethod.Kind.SCROLL_DOWN_UNTIL_VISIBLE,
+            ReusableMethod.Kind.SCROLL_UP_UNTIL_VISIBLE,
+            ReusableMethod.Kind.NAVIGATE_BACK_UNTIL_VISIBLE,
+            ReusableMethod.Kind.RETURN_TO_HOME,
+            ReusableMethod.Kind.CLOSE_KEYBOARD,
+            ReusableMethod.Kind.WAIT_FOR_VISIBILITY,
+            ReusableMethod.Kind.SCROLL_TILL_END_OF_SECTION,
+            ReusableMethod.Kind.HOLD_AND_DRAG,
+            ReusableMethod.Kind.DRAG_LEFT_TO_RIGHT,
+            ReusableMethod.Kind.DRAG_COIN_TO_END,
+            // The way into and out of a web page: the runner reads it by script once inside,
+            // and the generated test calls WebUtils exactly as the repo's silverPage does.
+            ReusableMethod.Kind.SWITCH_TO_WEBVIEW,
+            ReusableMethod.Kind.SWITCH_TO_NATIVE);
+
+    private static final java.util.Set<ReusableMethod.Kind> MAY_LEAVE_SCREEN_UNCHANGED = java.util.EnumSet.of(
+            ReusableMethod.Kind.SCROLL_DOWN_UNTIL_VISIBLE,
+            ReusableMethod.Kind.SCROLL_UP_UNTIL_VISIBLE,
+            ReusableMethod.Kind.NAVIGATE_BACK_UNTIL_VISIBLE,
+            ReusableMethod.Kind.RETURN_TO_HOME,
+            ReusableMethod.Kind.WAIT_FOR_VISIBILITY,
+            ReusableMethod.Kind.CLOSE_KEYBOARD,
+            // Switching context changes what the driver reads, not what the screen shows.
+            ReusableMethod.Kind.SWITCH_TO_WEBVIEW,
+            ReusableMethod.Kind.SWITCH_TO_NATIVE);
 
     public List<ReusableMethod> quickActions() {
         return catalog.stream()

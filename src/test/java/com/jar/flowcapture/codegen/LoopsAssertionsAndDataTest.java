@@ -150,8 +150,37 @@ class LoopsAssertionsAndDataTest {
 
         String code = page(flow);
         assertTrue(code.contains("public void coinSwipeFlow(String amount) {"), code);
-        assertTrue(code.contains(".sendKeys(amount);"), code);
-        assertFalse(code.contains("sendKeys(\"500\")"), code);
+        assertTrue(code.contains("\"text\", amount));"), code);
+        assertFalse(code.contains("\"500\""), code);
+    }
+
+    /**
+     * A native field gets exactly the value: sendKeys added "5" to the pre-filled 2000 on the
+     * Instant Save amount box (20005), and clear() did nothing there.
+     */
+    @Test
+    void aNativeInputReplacesWhatTheFieldHolds() {
+        String code = page(flowOf(input("amount field", "5")));
+
+        assertTrue(code.contains("DriverFactory.driver.executeScript(\"mobile: replaceElementValue\", Map.of(\n"
+                + "                \"elementId\", ((RemoteWebElement) waitForClick(coinSwipeLocators.getAmountField())).getId(), "
+                + "\"text\", \"5\"));"), code);
+        assertFalse(code.contains("sendKeys"), code);
+        assertTrue(code.contains("import basePackage.DriverFactory;"), code);
+        assertTrue(code.contains("import java.util.Map;"), code);
+        assertTrue(code.contains("import org.openqa.selenium.remote.RemoteWebElement;"), code);
+    }
+
+    /** Inside the WebView chromedriver types as a browser does, and has no replaceElementValue. */
+    @Test
+    void aWebViewInputStillUsesSendKeys() {
+        RecordedStep field = input("upi id", "a@b");
+        field.setCandidateLocators(List.of(new CandidateLocator(CandidateLocator.Strategy.WEB_ID, "upi", "input")));
+
+        String code = page(flowOf(field));
+
+        assertTrue(code.contains(".sendKeys(\"a@b\");"), code);
+        assertFalse(code.contains("replaceElementValue"), code);
     }
 
     @Test

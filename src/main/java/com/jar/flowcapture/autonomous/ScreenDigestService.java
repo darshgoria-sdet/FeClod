@@ -89,6 +89,14 @@ public class ScreenDigestService {
             for (ScreenElement element : elements) {
                 out.append(line(element)).append("\n");
             }
+            if (elements.stream().anyMatch(ScreenDigestService::isWebView)) {
+                // A WebView's page is not part of the native screen: what is listed inside it may
+                // be partial or nothing at all, and nothing in it can be found by the native
+                // locators a test would be given.
+                out.append("Part of this screen is a web page [webview]. To act on what is inside it, ")
+                        .append("call UTILITY SWITCH_TO_WEBVIEW first; the list then shows the page's own ")
+                        .append("elements.\n");
+            }
             return out.toString();
         }
 
@@ -100,8 +108,16 @@ public class ScreenDigestService {
             if (!e.resourceId().isBlank()) line.append(" id=").append(shortId(e.resourceId()));
             if (!e.text().isBlank()) line.append(" text=\"").append(clip(e.text())).append("\"");
             if (!e.contentDesc().isBlank()) line.append(" desc=\"").append(clip(e.contentDesc())).append("\"");
+            // Position only where it is the one way to tell an element apart. The model never
+            // acts on coordinates — the runner reads them from the node — but a Compose card with
+            // no text, id or description is otherwise identical to every other bare View, and
+            // where it sits is all that matches it to the screenshot. On a named element the
+            // position was tokens paid for on every line of every turn, for nothing.
+            boolean anonymous = e.resourceId().isBlank() && e.text().isBlank() && e.contentDesc().isBlank();
             int[] centre = e.centre();
-            if (centre != null) line.append(" at=(").append(centre[0]).append(",").append(centre[1]).append(")");
+            if (anonymous && centre != null) {
+                line.append(" at=(").append(centre[0]).append(",").append(centre[1]).append(")");
+            }
             return line.toString();
         }
 
@@ -111,6 +127,7 @@ public class ScreenDigestService {
             else if (e.clickable()) flags.add("tappable");
             if (e.scrollable()) flags.add("scrollable");
             if (!e.enabled()) flags.add("disabled");
+            if (isWebView(e)) flags.add("webview");
             return flags.isEmpty() ? "[text]" : "[" + String.join(",", flags) + "]";
         }
 
@@ -176,8 +193,15 @@ public class ScreenDigestService {
      * Something a person could point at: anything they could act on, or any words they could
      * read. Everything else is scaffolding.
      */
+    static boolean isWebView(ScreenElement element) {
+        return element.className() != null && element.className().endsWith("WebView");
+    }
+
     private boolean isWorthMentioning(SourceNode node) {
         if (hasNoArea(node)) return false;
+        // Kept even when bare: it is the one sign that part of the screen is a web page,
+        // which nothing else in the native tree says.
+        if (node.className() != null && node.className().endsWith("WebView")) return true;
         return isClickable(node) || isScrollable(node) || isEditable(node)
                 || flag(node, "checkable") || flag(node, "long-clickable")
                 || !node.text().isBlank() || !node.contentDesc().isBlank();

@@ -16,7 +16,7 @@
     (<code>./run.sh</code>). Until then, recording will fail with errors that do not mean what they say.
 </div>
     <header>
-        <h1>Flow Capture Studio</h1>
+        <h1>Flow Capture Studio <a class="header-link" href="/plans">Test plans</a></h1>
         <div class="device-controls">
             <span id="connectionStatus" class="status">not connected</span>
             <button id="connectBtn">Connect Device</button>
@@ -301,7 +301,7 @@
         </div>
         <input id="autopilotName" placeholder="Flow name, e.g. RewardsCoinSwipe" />
         <textarea id="autopilotSteps" rows="7"
-                  placeholder="One step per line, in plain words:&#10;Open the Rewards tab from the home screen&#10;Swipe the coin to collect it&#10;Check that the reward sheet appears"></textarea>
+                  placeholder="One step per line, in plain words. Add =&gt; and what should be on screen after it, and the run must check it before it can pass:&#10;Precondition: logged in with an uncollected coin&#10;Open the Rewards tab from the home screen =&gt; The Rewards header is visible&#10;Swipe the coin to collect it =&gt; The reward sheet appears"></textarea>
         <div class="autopilot-settings">
             <label class="checkbox-row">
                 <span>Give up after</span>

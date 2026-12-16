@@ -101,4 +101,58 @@ class LocatorIndexServiceTest {
         assertTrue(byValue.isPresent());
         assertEquals("payButton", byValue.get().getFieldName());
     }
+
+    /** Written exactly as the repo's locaters/webLocators/silverHomeScreen.java writes them. */
+    private static final String SILVER_HOME_SCREEN = """
+            package locaters.webLocators;
+
+            import org.openqa.selenium.WebElement;
+            import org.openqa.selenium.support.FindBy;
+
+            public class silverHomeScreen {
+                @FindBy(id = "save-autopay-button")
+                private WebElement saveAutopayutton;
+                @FindBy(id = "homescreen-one-time-buy-button")
+                private WebElement oneTimeBuy;
+            }
+            """;
+
+    private void addWebLocators() throws IOException {
+        Path dir = repo.resolve("src/main/Java/locaters/webLocators");
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("silverHomeScreen.java"), SILVER_HOME_SCREEN);
+        service.refresh();
+    }
+
+    @Test
+    void theRepoWebLocatorsAreIndexedAsWebLocators() throws IOException {
+        addWebLocators();
+
+        var declared = service.findDeclared("silverHomeScreen", "oneTimeBuy").orElseThrow();
+
+        assertEquals(CandidateLocator.Strategy.WEB_ID, declared.candidates().get(0).getStrategy());
+        assertEquals("homescreen-one-time-buy-button", declared.candidates().get(0).getValue());
+        assertEquals("locaters.webLocators", declared.ref().getLocatorsPackage());
+    }
+
+    @Test
+    void aWebElementRecordedAgainReusesTheRepoField() throws IOException {
+        addWebLocators();
+
+        var existing = service.findExisting(List.of(new CandidateLocator(
+                CandidateLocator.Strategy.WEB_ID, "homescreen-one-time-buy-button", "button")), "SilverFlowLocators");
+
+        assertEquals("silverHomeScreen", existing.orElseThrow().getLocatorsClassName());
+        assertEquals("oneTimeBuy", existing.get().getFieldName());
+    }
+
+    @Test
+    void anHtmlIdNeverMatchesANativeResourceIdOfTheSameName() throws IOException {
+        addWebLocators();
+
+        var existing = service.findExisting(List.of(new CandidateLocator(
+                CandidateLocator.Strategy.RESOURCE_ID, "save-autopay-button", "Button")), "SilverFlowLocators");
+
+        assertTrue(existing.isEmpty(), "same words, different context, different element");
+    }
 }

@@ -142,4 +142,91 @@ class BifrostClientTest {
         properties.getBifrost().setApiKey(null);
         assertFalse(client.isEnabled());
     }
+
+    /** Several pictures, each right after the caption that names it, and the question last. */
+    @Test
+    void captionedPicturesGoInOrderBeforeTheQuestion() {
+        JSONObject body = client.buildRequestBody(null, List.of(BifrostClient.Message.userWithAttachments(
+                "Which requirements?", List.of(
+                        new BifrostClient.Attachment("PRD page 4", "data:image/png;base64,AAAA"),
+                        new BifrostClient.Attachment("no picture", null),
+                        new BifrostClient.Attachment("Figma screen: Buy Gold", "BBBB")))), 100);
+
+        var content = body.getJSONArray("messages").getJSONObject(0).getJSONArray("content");
+        assertEquals(5, content.length(), content.toString());
+        assertEquals("PRD page 4", content.getJSONObject(0).getString("text"));
+        assertEquals("AAAA", content.getJSONObject(1).getJSONObject("source").getString("data"));
+        assertEquals("Figma screen: Buy Gold", content.getJSONObject(2).getString("text"));
+        assertEquals("image", content.getJSONObject(3).getString("type"));
+        assertEquals("Which requirements?", content.getJSONObject(4).getString("text"));
+    }
+
+    // --- streamed replies ---------------------------------------------------------------
+
+    private static JSONObject stream(String events) throws Exception {
+        return BifrostClient.readStream(new java.io.BufferedReader(new java.io.StringReader(events)));
+    }
+
+    @Test
+    void requestsAreStreamedSoTheGatewayNeverSeesAnIdleConnection() {
+        assertTrue(client.buildRequestBody(null, List.of(BifrostClient.Message.user("hi")), 100).getBoolean("stream"));
+    }
+
+    @Test
+    void aStreamedReplyIsPutBackTogetherAsOneReply() throws Exception {
+        JSONObject reply = stream("""
+                event: message_start
+                data: {"type":"message_start","message":{"content":[]}}
+
+                event: content_block_start
+                data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}
+
+                event: ping
+                data: {"type":"ping"}
+
+                data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+                data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"{\\"title\\":"}}
+
+                data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" \\"Buy ₹ Gold\\"}"}}
+
+                data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+                data: {"type":"message_stop"}
+                """);
+
+        assertEquals("end_turn", reply.getString("stop_reason"));
+        assertEquals("thinking", reply.getJSONArray("content").getJSONObject(0).getString("type"));
+        assertEquals("{\"title\": \"Buy ₹ Gold\"}", reply.getJSONArray("content").getJSONObject(1).getString("text"));
+    }
+
+    @Test
+    void anErrorPartWayThroughTheStreamIsAnErrorNotAShortAnswer() {
+        var thrown = assertThrows(IllegalStateException.class, () -> stream("""
+                data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"req"}}
+
+                data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+                """));
+
+        assertTrue(thrown.getMessage().contains("overloaded_error"), thrown.getMessage());
+    }
+
+    @Test
+    void aPlainJsonBodyIsReadAsItIs() throws Exception {
+        JSONObject reply = stream("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\n\"stop_reason\":\"end_turn\"}");
+
+        assertEquals("ok", reply.getJSONArray("content").getJSONObject(0).getString("text"));
+        assertThrows(IllegalStateException.class, () -> stream("{\"type\":\"error\",\"error\":{\"message\":\"no provider\"}}"));
+    }
+
+    @Test
+    void anEffortIsSentOnlyWhenOneIsGiven() {
+        var conversation = List.of(BifrostClient.Message.user("hi"));
+
+        assertEquals("medium", client.buildRequestBody(null, conversation, 100, "medium")
+                .getJSONObject("output_config").getString("effort"));
+        assertFalse(client.buildRequestBody(null, conversation, 100).has("output_config"));
+    }
 }

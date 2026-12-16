@@ -327,6 +327,8 @@ public class LocatorRanker {
             case EXACT_TEXT_XPATH, TEXT_CONTAINS_UIAUTOMATOR -> countTextMatches(root, candidate);
             case CLASS_NAME_XPATH, INDEXED_UNDER_ANCHOR -> countByXPath(root, candidate.getValue());
             case INDEX_BASED -> 0;
+            // Web locators address HTML, which a native page source does not contain.
+            case WEB_ID, WEB_CSS, WEB_XPATH -> 0;
         };
     }
 

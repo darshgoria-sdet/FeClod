@@ -41,6 +41,12 @@ public class FlowCaptureProperties {
     @NestedConfigurationProperty
     private Bifrost bifrost = new Bifrost();
 
+    @NestedConfigurationProperty
+    private Autopilot autopilot = new Autopilot();
+
+    @NestedConfigurationProperty
+    private Figma figma = new Figma();
+
     @Data
     public static class Appium {
         private String serverUrl;
@@ -49,6 +55,14 @@ public class FlowCaptureProperties {
         private String deviceName;
         /** Matches androidPackage in Jar_Frontend_Automation's config.properties — used by the openApp/closeApp quick actions. */
         private String androidPackage;
+        /**
+         * The chromedriver that matches the device's WebView, needed to switch into the
+         * WEBVIEW context at all. Same capabilities as the target repo's DriverFactory, so a
+         * WebView that the generated test can reach is one this tool can reach too.
+         */
+        private String chromedriverExecutable;
+        private boolean ensureWebviewsHavePages = true;
+        private boolean recreateChromeDriverSessions = true;
 
         /**
          * UiAutomator2 driver settings sent as appium:settings[...] capabilities.
@@ -86,6 +100,42 @@ public class FlowCaptureProperties {
         private boolean preferMjpeg;
 
         private String adbPath;
+    }
+
+    /**
+     * Figma's REST API, for reading the designs a test plan is drafted from.
+     *
+     * A personal access token, read-only (File content: read). Never committed: set
+     * FIGMA_TOKEN in the environment the studio is launched from.
+     */
+    @Data
+    public static class Figma {
+        private String token;
+        private String baseUrl = "https://api.figma.com";
+        /**
+         * Each screen is a picture sent to the model. A 270x585 picture is about 200 tokens, so
+         * a whole feature board (the Buy Gold redesign has 44 screens across two sections) is
+         * affordable; past this the board is a whole product, not a feature.
+         */
+        private int maxScreens = 40;
+        /** 0.75 of a 360-wide frame: the copy stays legible in the picture. */
+        private double imageScale = 0.75;
+    }
+
+    @Data
+    public static class Autopilot {
+        /**
+         * Something only the home screen shows, for proving a batch is back there between cases.
+         *
+         * Only a fallback: the anchor normally comes from the target repo's own
+         * HomeScreenLocators.profileIcon, which is human-verified and carries every alternative
+         * the app uses. This is for running without that repo — say, the profile icon's
+         * content-desc. Blank means no fallback.
+         */
+        private String homeAnchor;
+        /** How homeAnchor describes the element: TEXT, RESOURCE_ID or CONTENT_DESC. */
+        private com.jar.flowcapture.capture.ElementDescription.Kind homeAnchorKind =
+                com.jar.flowcapture.capture.ElementDescription.Kind.CONTENT_DESC;
     }
 
     @Data

@@ -18,6 +18,11 @@ public interface ModelVoice {
 
     String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens);
 
+    /** With a reasoning effort ("low", "medium", "high"); voices that have no such setting ignore it. */
+    default String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens, String effort) {
+        return respond(systemContext, conversation, maxTokens);
+    }
+
     /** True when there is actually something to ask. */
     boolean isAvailable();
 
@@ -34,6 +39,11 @@ public interface ModelVoice {
         @Override
         public String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens) {
             return bifrost.ask(systemContext, conversation, maxTokens);
+        }
+
+        @Override
+        public String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens, String effort) {
+            return bifrost.ask(systemContext, conversation, maxTokens, effort);
         }
 
         @Override

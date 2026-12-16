@@ -26,9 +26,17 @@ import java.util.List;
 public class UtilityExecutor {
 
     private final AppiumSessionService appium;
+    /** Null where nothing can set the mock (tests that do not need it). */
+    private final PaymentMockExecutor paymentMock;
 
     public UtilityExecutor(AppiumSessionService appium) {
+        this(appium, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public UtilityExecutor(AppiumSessionService appium, PaymentMockExecutor paymentMock) {
         this.appium = appium;
+        this.paymentMock = paymentMock;
     }
 
     /**
@@ -108,8 +116,17 @@ public class UtilityExecutor {
                         "Clicked successfully, but the expected element did not appear within 20s");
             }
 
+            // --- staging payment mock: Dev Tools, driven through the repo's own DevLocators ---
+            case CHANGE_PAYMENT_STATUS -> {
+                if (paymentMock == null) {
+                    throw new IllegalArgumentException("Setting the payment mock is not available here.");
+                }
+                paymentMock.apply(args == null ? null : args.scalarFor("autoPayStatus"),
+                        args == null ? null : args.scalarFor("manualPayStatus"));
+            }
+
             // --- not executable here ---
-            case COMPLETE_PHONEPE_PAYMENT, GO_TO_HOME, CHANGE_PAYMENT_STATUS -> throw new IllegalArgumentException(
+            case COMPLETE_PHONEPE_PAYMENT, GO_TO_HOME -> throw new IllegalArgumentException(
                     method.getFullyQualifiedCall() + " cannot be driven from the dashboard — it depends on the "
                             + "target repo's own config and payment simulator wiring. Perform it by hand on the "
                             + "phone, then record it as a step so the generated code still calls the real method.");

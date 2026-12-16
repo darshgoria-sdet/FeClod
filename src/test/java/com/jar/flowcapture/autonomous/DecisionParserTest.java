@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class DecisionParserTest {
 
-    private final DecisionParser parser = new DecisionParser();
+    private final DecisionParser parser = new DecisionParser(new com.jar.flowcapture.catalog.MethodCatalogService());
 
     /** #3 title (text), #4 rewards_tab (tappable), #6 amount (input), #7 proceed (disabled). */
     private final ScreenDigest screen = new ScreenDigestService().digest(
@@ -222,5 +222,99 @@ class DecisionParserTest {
         for (RunnerDecision.AssertKind kind : RunnerDecision.AssertKind.values()) {
             assertTrue(DecisionParser.SCHEMA_INSTRUCTIONS.contains(kind.name()), kind + " is not in the schema");
         }
+    }
+
+    // --- UTILITY ---------------------------------------------------------------------------
+
+    @Test
+    void aHelperTakesAnElementNotOnScreenByItsWords() {
+        RunnerDecision decision = accept("""
+                {"action":"UTILITY","method":"scroll_down_until_visible","args":{"element":" Gold SIP "},
+                 "reasoning":"the SIP card is below the fold"}""");
+
+        assertEquals(RunnerDecision.Action.UTILITY, decision.action());
+        assertEquals("SCROLL_DOWN_UNTIL_VISIBLE", decision.utility().method().getKind().name());
+        assertEquals(java.util.Map.of("element", "Gold SIP"), decision.utility().offScreen());
+        assertTrue(decision.utility().onScreen().isEmpty());
+        assertFalse(decision.expectsTheScreenToChange(), "finding it already there is still success");
+    }
+
+    @Test
+    void aHelperTakesAnOnScreenElementByItsIdWithOrWithoutTheHash() {
+        int tab = idOf("rewards_tab");
+        RunnerDecision decision = accept("""
+                {"action":"UTILITY","method":"HOLD_AND_DRAG","args":{"element":"#%d"},"reasoning":"drag it"}"""
+                .formatted(tab));
+
+        assertEquals(java.util.Map.of("element", tab), decision.utility().onScreen());
+        assertTrue(decision.expectsTheScreenToChange(), "a drag that moves nothing did nothing");
+    }
+
+    @Test
+    void aHelperThatSuppliesItsOwnArgumentNeedsNone() {
+        RunnerDecision decision = accept("""
+                {"action":"UTILITY","method":"RETURN_TO_HOME","reasoning":"start the next case from home"}""");
+
+        assertTrue(decision.utility().onScreen().isEmpty());
+        assertTrue(decision.utility().offScreen().isEmpty());
+    }
+
+    @Test
+    void aMethodThatIsNotOfferedIsRefusedWithTheOnesThatAre() {
+        String unknown = reject("""
+                {"action":"UTILITY","method":"FLY_TO_THE_MOON","reasoning":"x"}""");
+        assertTrue(unknown.contains("SCROLL_DOWN_UNTIL_VISIBLE"), unknown);
+
+        // Real methods, but ones this tool cannot run alone or that would break the next turn.
+        for (String excluded : new String[]{"COMPLETE_PHONEPE_PAYMENT", "GO_TO_HOME", "OPEN_APP", "CLOSE_APP"}) {
+            String feedback = reject("{\"action\":\"UTILITY\",\"method\":\"" + excluded + "\",\"reasoning\":\"x\"}");
+            assertTrue(feedback.contains("is not a method you can call"), excluded + ": " + feedback);
+        }
+    }
+
+    @Test
+    void aHelperIsRefusedWhenAnArgumentIsMissingWrongOrExtra() {
+        String noMethod = reject("""
+                {"action":"UTILITY","reasoning":"x"}""");
+        assertTrue(noMethod.contains("\"method\""), noMethod);
+
+        String noWords = reject("""
+                {"action":"UTILITY","method":"SCROLL_DOWN_UNTIL_VISIBLE","args":{},"reasoning":"x"}""");
+        assertTrue(noWords.contains("visible text"), noWords);
+
+        String idForOffScreen = reject("""
+                {"action":"UTILITY","method":"SCROLL_DOWN_UNTIL_VISIBLE","args":{"element":4},"reasoning":"x"}""");
+        assertTrue(idForOffScreen.contains("name it by what it says"), idForOffScreen);
+
+        String wordsForOnScreen = reject("""
+                {"action":"UTILITY","method":"HOLD_AND_DRAG","args":{"element":"Rewards"},"reasoning":"x"}""");
+        assertTrue(wordsForOnScreen.contains("#id"), wordsForOnScreen);
+
+        String notShown = reject("""
+                {"action":"UTILITY","method":"HOLD_AND_DRAG","args":{"element":99},"reasoning":"x"}""");
+        assertTrue(notShown.contains("no element #99"), notShown);
+
+        String extra = reject("""
+                {"action":"UTILITY","method":"CLOSE_KEYBOARD","args":{"element":3},"reasoning":"x"}""");
+        assertTrue(extra.contains("takes no arguments"), extra);
+    }
+
+    @Test
+    void theUnknownActionMessageNamesUtility() {
+        String feedback = reject("""
+                {"action":"SWIPE","reasoning":"x"}""");
+        assertTrue(feedback.contains("UTILITY"), feedback);
+    }
+
+    @Test
+    void failEndsTheRunAndMustSayWhy() {
+        RunnerDecision decision = accept("""
+                {"action":"FAIL","testCaseStep":2,"reasoning":"expected Next, it reads Retry"}""");
+        assertTrue(decision.endsTheRun());
+        assertFalse(decision.touchesTheDevice());
+
+        String feedback = reject("""
+                {"action":"FAIL","testCaseStep":2}""");
+        assertTrue(feedback.contains("reasoning"), feedback);
     }
 }

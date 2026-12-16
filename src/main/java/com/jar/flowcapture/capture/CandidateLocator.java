@@ -38,7 +38,23 @@ public class CandidateLocator {
          * content-description had nothing to offer but a container XPath matching dozens.
          */
         INDEXED_UNDER_ANCHOR(6, true),
-        INDEX_BASED(7, true);
+        INDEX_BASED(7, true),
+
+        // Inside a WebView the element is HTML, found in the WEBVIEW context — the repo writes
+        // these as Selenium @FindBy on a WebElement (locaters/webLocators/silverHomeScreen).
+        // Kept apart from the native strategies on purpose: an HTML id is not a resource-id,
+        // and treating one as the other would match the wrong element in the wrong context.
+        /** {@code @FindBy(id = ...)} — the repo's own web locators use only this. */
+        WEB_ID(1, false),
+        /** {@code @FindBy(css = ...)} on a test attribute or an accessible label. */
+        WEB_CSS(2, false),
+        /** {@code @FindBy(xpath = ...)} on the element's visible text. */
+        WEB_XPATH(3, false);
+
+        /** Found in the WEBVIEW context rather than the native one. */
+        public boolean isWeb() {
+            return this == WEB_ID || this == WEB_CSS || this == WEB_XPATH;
+        }
 
         public final int priority;
         public final boolean brittle;

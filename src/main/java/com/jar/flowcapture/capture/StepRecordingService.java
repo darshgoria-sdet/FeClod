@@ -3,10 +3,14 @@ package com.jar.flowcapture.capture;
 import com.jar.flowcapture.appium.AppiumSessionService;
 import com.jar.flowcapture.catalog.ReusableMethod;
 import com.jar.flowcapture.codegen.NameUtils;
+import com.jar.flowcapture.execute.UtilityExecutor;
+import com.jar.flowcapture.reuse.LocatorIndexService;
 
 import lombok.extern.slf4j.Slf4j;
+import org.openqa.selenium.By;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -30,12 +34,17 @@ public class StepRecordingService {
     private final AppiumSessionService appium;
     private final ClickResolverService clickResolver;
     private final FlowSessionService flowSession;
+    private final LocatorIndexService locatorIndex;
+    private final UtilityExecutor utilityExecutor;
 
     public StepRecordingService(AppiumSessionService appium, ClickResolverService clickResolver,
-                                FlowSessionService flowSession) {
+                                FlowSessionService flowSession, LocatorIndexService locatorIndex,
+                                UtilityExecutor utilityExecutor) {
         this.appium = appium;
         this.clickResolver = clickResolver;
         this.flowSession = flowSession;
+        this.locatorIndex = locatorIndex;
+        this.utilityExecutor = utilityExecutor;
     }
 
     /**
@@ -46,6 +55,7 @@ public class StepRecordingService {
     public record Recorded(RecordedStep step, List<CandidateLocator> candidates) {}
 
     public Recorded recordTap(int x, int y, String actionLabel) {
+        requireNative();
         String pageSource = appium.capturePageSource();
         ClickResolverService.ResolvedElement resolved = clickResolver.resolve(pageSource, x, y);
 
@@ -63,6 +73,7 @@ public class StepRecordingService {
     }
 
     public Recorded recordInput(int x, int y, String actionLabel, String value) {
+        requireNative();
         String pageSource = appium.capturePageSource();
         ClickResolverService.ResolvedElement resolved = clickResolver.resolve(pageSource, x, y);
 
@@ -74,11 +85,31 @@ public class StepRecordingService {
         step.setInputValue(value);
 
         appium.tap(x, y);
-        appium.typeText(value);
+        enter(resolved.candidates(), value);
         step.setScreenshotThumbnailBase64(screenshotSafely());
 
         append(step);
         return new Recorded(step, resolved.candidates());
+    }
+
+    /** The field the tap just focused; Compose focuses the EditText itself. */
+    static final By FOCUSED_FIELD = By.xpath("//*[@focused='true' and contains(@class,'EditText')]");
+
+    /**
+     * Puts exactly this value in the field. An INPUT step means "the field holds this", which is
+     * what the tester and the model mean by "enter 5" — not "add 5 to whatever was there". The
+     * field is found by its own locator, then as the focused field; only a field that is
+     * neither (a custom keypad that never focuses a text field) is typed into key by key.
+     */
+    private void enter(List<CandidateLocator> candidates, String value) {
+        By own = LocatorBy.firstExecutable(candidates);
+        try {
+            if (own != null && appium.replaceText(own, value)) return;
+            if (appium.replaceText(FOCUSED_FIELD, value)) return;
+        } catch (RuntimeException e) {
+            log.warn("Could not replace the field's text, typing instead: {}", e.getMessage());
+        }
+        appium.typeText(value);
     }
 
     /**
@@ -126,11 +157,12 @@ public class StepRecordingService {
      * generates an assertion against the wrong element.
      */
     public Recorded recordCheck(int x, int y, String actionLabel, StepAssertion assertion) {
+        requireNative();
         String pageSource = appium.capturePageSource();
         ClickResolverService.ResolvedElement resolved = clickResolver.resolve(pageSource, x, y);
 
         Optional<RecordedStep> previous = lastStep();
-        if (previous.isPresent() && sameElement(previous.get(), resolved)) {
+        if (previous.isPresent() && sameElement(previous.get(), resolved.candidates())) {
             attachAssertion(previous.get(), assertion);
             return new Recorded(previous.get(), resolved.candidates());
         }
@@ -148,13 +180,207 @@ public class StepRecordingService {
     }
 
     /** Same element if their best locators agree — the only identity a recorded step has. */
-    private boolean sameElement(RecordedStep step, ClickResolverService.ResolvedElement resolved) {
+    private boolean sameElement(RecordedStep step, List<CandidateLocator> candidates) {
         List<CandidateLocator> theirs = step.getCandidateLocators();
-        if (theirs == null || theirs.isEmpty() || resolved.candidates().isEmpty()) return false;
+        if (theirs == null || theirs.isEmpty() || candidates.isEmpty()) return false;
         CandidateLocator a = theirs.get(0);
-        CandidateLocator b = resolved.candidates().get(0);
+        CandidateLocator b = candidates.get(0);
         return a.getStrategy() == b.getStrategy()
                 && a.getValue() != null && a.getValue().equals(b.getValue());
+    }
+
+    // --- inside a WebView ---------------------------------------------------------------
+    //
+    // An HTML element has no place in the native page source and no meaning as a screen
+    // coordinate, so these take the element's web locators instead and act through them —
+    // which is also exactly how the generated test will find it.
+
+    public Recorded recordWebTap(List<CandidateLocator> candidates, String actionLabel) {
+        List<CandidateLocator> ranked = rankWeb(candidates);
+        RecordedStep step = webStep(RecordedStep.ActionType.TAP, actionLabel, ranked);
+        appium.clickResolved(LocatorBy.toBy(ranked.get(0)));
+        step.setScreenshotThumbnailBase64(screenshotSafely());
+        append(step);
+        return new Recorded(step, ranked);
+    }
+
+    public Recorded recordWebInput(List<CandidateLocator> candidates, String actionLabel, String value) {
+        List<CandidateLocator> ranked = rankWeb(candidates);
+        RecordedStep step = webStep(RecordedStep.ActionType.INPUT, actionLabel, ranked);
+        step.setInputValue(value);
+        appium.typeIntoResolved(LocatorBy.toBy(ranked.get(0)), value);
+        step.setScreenshotThumbnailBase64(screenshotSafely());
+        append(step);
+        return new Recorded(step, ranked);
+    }
+
+    public Recorded recordWebCheck(List<CandidateLocator> candidates, String actionLabel, StepAssertion assertion) {
+        List<CandidateLocator> ranked = rankWeb(candidates);
+        Optional<RecordedStep> previous = lastStep();
+        if (previous.isPresent() && sameElement(previous.get(), ranked)) {
+            attachAssertion(previous.get(), assertion);
+            return new Recorded(previous.get(), ranked);
+        }
+        RecordedStep step = webStep(RecordedStep.ActionType.CHECK, actionLabel, ranked);
+        step.setAssertion(assertion);
+        step.setScreenshotThumbnailBase64(screenshotSafely());
+        append(step);
+        return new Recorded(step, ranked);
+    }
+
+    private RecordedStep webStep(RecordedStep.ActionType type, String actionLabel, List<CandidateLocator> ranked) {
+        RecordedStep step = new RecordedStep();
+        step.setActionType(type);
+        step.setActionLabel(actionLabel);
+        step.setCandidateLocators(ranked);
+        step.setElementFieldName(NameUtils.toFieldName(actionLabel));
+        return step;
+    }
+
+    /**
+     * Keeps the locators that actually find the element, those finding exactly one thing
+     * first. Measured on the live page rather than trusted: a text XPath on "Buy" can match
+     * three buttons, and the generated test would click whichever came first.
+     *
+     * @throws IllegalArgumentException when nothing can find it — the step is not recorded,
+     *         because a generated test could not find it either
+     */
+    private List<CandidateLocator> rankWeb(List<CandidateLocator> candidates) {
+        if (candidates == null || candidates.isEmpty()) {
+            throw new IllegalArgumentException("That element has no id, test attribute or text to find it "
+                    + "by again, so a test could not use it. If another element does the same job, use that.");
+        }
+        List<CandidateLocator> unique = new ArrayList<>();
+        List<CandidateLocator> shared = new ArrayList<>();
+        for (CandidateLocator candidate : candidates) {
+            int matches = appium.countMatches(LocatorBy.toBy(candidate));
+            candidate.setMatchCount(matches);
+            if (matches == 1) unique.add(candidate);
+            else if (matches > 1) shared.add(candidate);
+        }
+        unique.addAll(shared);
+        if (unique.isEmpty()) {
+            throw new IllegalArgumentException("None of that element's locators found it on the page ("
+                    + candidates.stream().map(CandidateLocator::getValue).toList() + ").");
+        }
+        return unique;
+    }
+
+    /** The coordinate-based recorders read the native page source, which a WebView context does not have. */
+    private void requireNative() {
+        if (appium.isInWebView()) {
+            throw new IllegalStateException("The driver is inside the app's WebView, where elements are not "
+                    + "picked by screen position. Switch back to native (WebUtils.switchToNative) first.");
+        }
+    }
+
+    /**
+     * Ranked locators for whatever is at this point on screen, touching nothing.
+     *
+     * For an element that is an argument to a utility call rather than a step of its own — the
+     * coin in a swipe-to-buy drag, the section in a scroll-to-end.
+     */
+    public List<CandidateLocator> candidatesAt(int x, int y) {
+        requireNative();
+        return clickResolver.resolve(appium.capturePageSource(), x, y).candidates();
+    }
+
+    /**
+     * Runs a catalogued utility method on the device and records it as a step.
+     *
+     * Both the dashboard's quick actions and the autopilot come through here, so a call one of
+     * them records is the call the other would have — the same preset arguments, the same
+     * names, the same reuse of a locator the repo already declares.
+     *
+     * The order is the point. Arguments are named and resolved first, then the method runs,
+     * and only then is anything appended: a method that throws (an element it cannot find, an
+     * argument that is missing) leaves the flow exactly as it was, rather than generating a
+     * call that would fail at playback.
+     *
+     * @throws IllegalArgumentException when the method cannot run as asked — the message says
+     *         why, in terms a person (or a model) can act on
+     */
+    public Recorded recordUtility(ReusableMethod method, UtilityArgs args) {
+        UtilityArgs resolved = args == null ? new UtilityArgs() : args;
+        prepareUtilityArgs(method, resolved);
+
+        if (utilityExecutor.isExecutable(method)) {
+            utilityExecutor.execute(method, resolved);
+        }
+
+        RecordedStep step = new RecordedStep();
+        step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
+        step.setActionLabel(method.getHumanDescription());
+        step.setUtilityMethodKind(method.getKind().name());
+        step.setUtilityArgs(resolved);
+        step.setScreenshotThumbnailBase64(screenshotSafely());
+
+        append(step);
+        return new Recorded(step, List.of());
+    }
+
+    /**
+     * Fills in and names a utility call's element arguments, without running anything.
+     *
+     * Separate from {@link #recordUtility} because inserting a step between two recorded ones
+     * must not run it — the phone is not on that step's screen — but its arguments still need
+     * names and still need to reuse a locator the repo already has.
+     */
+    public void prepareUtilityArgs(ReusableMethod method, UtilityArgs args) {
+        applyPresetArgs(method, args);
+        nameElementTargets(method, args);
+    }
+
+    /**
+     * Supplies the element argument for a method pinned to a known repo locator, so nobody has
+     * to re-describe the same element on every recording.
+     *
+     * The resolved target carries reusedFrom, which is the whole point: the generated code
+     * calls homeScreenLocators.getProfileIcon() rather than redeclaring a fifth copy of that
+     * locator in this flow's own Locators class.
+     */
+    private void applyPresetArgs(ReusableMethod method, UtilityArgs args) {
+        if (!method.isAutoResolvedArgs()) return;
+        if (!args.elementsFor("element").isEmpty()) return;
+
+        String cls = method.getPresetLocatorClass();
+        String field = method.getPresetLocatorField();
+        var declared = locatorIndex.findDeclared(cls, field);
+        if (declared.isEmpty()) {
+            // The index is rebuilt per flow, but the repo is a live working copy — one retry
+            // covers the case where the file appeared after this flow started.
+            locatorIndex.refresh();
+            declared = locatorIndex.findDeclared(cls, field);
+        }
+        var found = declared.orElseThrow(() -> new IllegalArgumentException(
+                cls + "." + field + " was not found in the target repo's locaters/ tree — it may have been "
+                        + "renamed or moved. Use \"navigateBackUntilElementFound\" and pick the element by hand."));
+
+        UtilityArgs.ElementTarget target = new UtilityArgs.ElementTarget();
+        target.setParamName("element");
+        target.setFieldName(found.ref().getFieldName());
+        target.setCandidateLocators(found.candidates());
+        target.setReusedFrom(found.ref());
+        args.getElements().add(target);
+    }
+
+    /**
+     * Gives each element argument a Java field name and, where the locator already exists in
+     * the repo, attaches that reference so codegen calls through the existing class instead of
+     * declaring the element again.
+     */
+    private void nameElementTargets(ReusableMethod method, UtilityArgs args) {
+        String generating = NameUtils.toClassName(flowSession.requireCurrentFlow().getFlowName()) + "Locators";
+        for (UtilityArgs.ElementTarget target : args.getElements()) {
+            if (target.getFieldName() == null || target.getFieldName().isBlank()) {
+                target.setFieldName(NameUtils.toFieldName(
+                        target.getParamName() == null ? method.getKind().name() : target.getParamName()));
+            }
+            if (target.getReusedFrom() == null) {
+                locatorIndex.findExisting(target.getCandidateLocators(), generating)
+                        .ifPresent(target::setReusedFrom);
+            }
+        }
     }
 
     /** The step most recently added to the flow, for a caller wanting to hang a check on it. */

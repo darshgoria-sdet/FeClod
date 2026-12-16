@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Test plans · Flow Capture Studio</title>
+    <link rel="stylesheet" href="/css/dashboard.css">
+    <link rel="stylesheet" href="/css/plans.css">
+</head>
+<body>
+<div class="layout">
+    <header>
+        <h1>Test plans</h1>
+        <div class="device-controls">
+            <a class="nav-link" href="/">Recorder</a>
+        </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <div class="plans-main">
+        <aside class="plans-side">
+            <button id="newPlanBtn" class="primary">New plan</button>
+            <div id="planList" class="plan-list"></div>
+        </aside>
+
+        <section class="plans-body">
+            <!-- New plan: the PRD (file or text), the Figma link, and how to reach the feature. -->
+            <form id="newPlanForm" class="plan-form hidden">
+                <h2>New test plan</h2>
+                <label>Feature name <span class="hint">optional; read from the PRD when blank</span>
+                    <input name="title" placeholder="Manual Buy Gold revamp">
+                </label>
+                <label>PRD as PDF
+                    <span class="hint">Confluence: ••• &gt; Export &gt; PDF. Google Docs: File &gt; Download &gt; PDF.</span>
+                    <input type="file" name="prdFile" accept="application/pdf,.pdf">
+                </label>
+                <label>…or paste the PRD text
+                    <textarea name="prdText" rows="5" placeholder="Only if there is no PDF"></textarea>
+                </label>
+                <label>Figma links <span class="hint">one per line; select each section of the feature, then Copy link to selection</span>
+                    <textarea name="figmaUrl" rows="2" placeholder="https://www.figma.com/design/…?node-id=…"></textarea>
+                </label>
+                <div id="figmaMissing" class="note-warn hidden">
+                    No Figma token is set, so a Figma link cannot be read. Launch the studio with
+                    <code>FIGMA_TOKEN</code> set, or draft from the PRD alone.
+                </div>
+                <label>How to reach the feature from home <span class="hint">every case starts on the home screen</span>
+                    <input name="entryPath" placeholder="Home > Buy Gold (opens the Instant Save screen)">
+                </label>
+                <div class="form-actions">
+                    <button type="submit" class="primary" id="createPlanBtn">Draft test plan</button>
+                    <button type="button" id="cancelPlanBtn">Cancel</button>
+                </div>
+            </form>
+
+            <div id="planEmpty" class="plan-empty">Pick a plan, or start a new one from a PRD and its Figma design.</div>
+            <div id="planView" class="hidden"></div>
+        </section>
+    </div>
+</div>
+<script src="/js/plans.js"></script>
+</body>
+</html>

@@ -3735,6 +3735,7 @@ async function pollAutopilot() {
 function outcomeWording(status) {
     return {
         DONE: 'finished',
+        FAILED: 'failed — the app did not do what the case expects',
         STUCK: 'stopped — it was not sure',
         NO_PROGRESS: 'stopped — nothing was changing',
         LOOPING: 'stopped — going in circles',
@@ -3867,18 +3868,38 @@ function renderDrafts(cases) {
         }
         card.appendChild(head);
 
+        const preconditions = c.preconditions || [];
+        if (preconditions.length) {
+            const given = document.createElement('div');
+            given.className = 'draft-case-given';
+            given.textContent = 'Given: ' + preconditions.join('; ');
+            card.appendChild(given);
+        }
+
+        const expected = c.expected || [];
         const list = document.createElement('ol');
-        c.steps.forEach(step => {
+        c.steps.forEach((step, i) => {
             const li = document.createElement('li');
             li.textContent = step;
+            // The expected result is what the run must check on screen before it can pass, so
+            // it is shown with its step rather than left for the reader to infer.
+            if (expected[i]) {
+                const expect = document.createElement('div');
+                expect.className = 'draft-case-expect';
+                expect.textContent = '→ ' + expected[i];
+                li.appendChild(expect);
+            }
             list.appendChild(li);
         });
         card.appendChild(list);
 
-        // Chosen, not run: the steps land in the form so they can still be edited.
+        // Chosen, not run: the steps land in the form so they can still be edited — in the
+        // same "step => expected" and "Precondition:" lines a person would type.
         card.addEventListener('click', () => {
             autopilotNameInput.value = c.name;
-            autopilotStepsInput.value = c.steps.join('\n');
+            autopilotStepsInput.value = preconditions.map(p => 'Precondition: ' + p)
+                .concat(c.steps.map((step, i) => expected[i] ? step + ' => ' + expected[i] : step))
+                .join('\n');
             closeDraftArea();
         });
         autopilotDraftResults.appendChild(card);
@@ -3970,7 +3991,11 @@ function renderBatchCases(cases) {
 
         const state = document.createElement('span');
         state.className = 'case-state';
-        state.textContent = c.state === 'finished' ? (c.success ? 'passed' : 'stopped') : c.state;
+        // "failed" is the app being wrong, "stopped" is the run not getting there: a QA lead
+        // reading the batch acts on them completely differently.
+        state.textContent = c.state === 'finished'
+            ? (c.success ? 'passed' : (c.outcome === 'FAILED' ? 'failed' : 'stopped'))
+            : c.state;
         row.appendChild(state);
 
         const name = document.createElement('span');
@@ -3985,6 +4010,14 @@ function renderBatchCases(cases) {
             // LEFT_THE_APP mean completely different things about the feature.
             why.textContent = c.reason;
             row.appendChild(why);
+        }
+        if (c.note) {
+            // Where the case started: a skipped case says why it was not run, and a run one
+            // says when its starting screen was not what its steps assume.
+            const where = document.createElement('span');
+            where.className = 'case-why case-note';
+            where.textContent = c.note;
+            row.appendChild(where);
         }
         autopilotCases.appendChild(row);
     });

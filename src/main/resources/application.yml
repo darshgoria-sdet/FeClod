@@ -2,6 +2,12 @@ server:
   port: 8787
 
 spring:
+  servlet:
+    multipart:
+      # PRDs exported from Confluence or Google Docs carry their mock-ups as images; the
+      # sample Buy Gold PRD is 1.3 MB, over Spring's 1 MB default.
+      max-file-size: 25MB
+      max-request-size: 25MB
   thymeleaf:
     cache: false
   web:
@@ -19,7 +25,7 @@ spring:
 flow-capture:
   # Local clone of Jar_Frontend_Automation that generated files get written into.
   # Override with --flow-capture.target-repo-path=/abs/path when launching.
-  target-repo-path: /Users/apple/Desktop/RegressionRun/TransactionsRevamp/Jar_Frontend_Automation
+  target-repo-path: "/Users/darshrajeshbhaigoria/Desktop/FE automation/Jar_Frontend_Automation"
 
   # Used by "Verify for real", which runs the generated TestNG class through Maven in the
   # target repo. An absolute path, because the studio is usually started from a desktop app
@@ -48,6 +54,11 @@ flow-capture:
     # It adds one text — the clock — and a standing risk that a locator matches system UI.
     # Keep these in step with DriverFactory's Android branch in the target repo — a locator
     # recorded against a richer tree than the test run sees passes here and fails there.
+    # Matches DriverFactory's Android branch in the target repo: without a chromedriver that
+    # fits the device's WebView, switching into the WEBVIEW context fails.
+    chromedriver-executable: ${user.home}/.appium/chromedrivers/chromedriver151
+    ensure-webviews-have-pages: true
+    recreate-chrome-driver-sessions: true
     settings:
       allowInvisibleElements: true
       enableMultiWindows: false
@@ -76,3 +87,19 @@ flow-capture:
     # provider prefix: a bare "claude-sonnet-5" comes back as "could not auto resolve a
     # provider". GET /v1/models on the gateway lists what this key is allowed to use.
     model: vertex/claude-sonnet-5-5
+
+  figma:
+    # Read-only personal access token (Figma > Settings > Security > Personal access tokens,
+    # scope "File content: read"). Never commit one: set FIGMA_TOKEN when launching.
+    token: ${FIGMA_TOKEN:}
+    max-screens: 40
+    image-scale: 0.75
+
+  autopilot:
+    # Between batch cases the app is restarted and must be PROVEN to be on the home screen
+    # before the next case runs. The proof normally comes from the target repo's
+    # HomeScreenLocators.profileIcon. Without that repo, name something only the home screen
+    # shows here (kind: TEXT, RESOURCE_ID or CONTENT_DESC); left blank, cases still run but
+    # each is marked as starting on an unverified screen.
+    home-anchor:
+    home-anchor-kind: CONTENT_DESC

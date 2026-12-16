@@ -42,6 +42,11 @@ class BatchRunServiceTest {
             return unsettledReads-- > 0 ? "<still-starting " + pageReads + "/>" : "<settled/>";
         }
 
+        /** True while the app shows its home screen. */
+        volatile boolean onHome = true;
+        /** How many coming restarts land somewhere other than home, with back no help either. */
+        volatile int restartsAwayFromHome;
+
         @Override
         public synchronized void closeApp() {
             if (failRestart) throw new IllegalStateException("adb went away");
@@ -51,6 +56,17 @@ class BatchRunServiceTest {
         @Override
         public synchronized void openApp() {
             if (failRestart) throw new IllegalStateException("adb went away");
+            onHome = restartsAwayFromHome-- <= 0;
+        }
+
+        @Override
+        public synchronized org.openqa.selenium.By firstVisible(List<org.openqa.selenium.By> locators) {
+            return onHome ? locators.get(0) : null;
+        }
+
+        @Override
+        public synchronized org.openqa.selenium.By navigateBackUntilAnyFound(List<org.openqa.selenium.By> locators) {
+            return firstVisible(locators);
         }
     }
 
@@ -61,6 +77,9 @@ class BatchRunServiceTest {
         final java.util.Map<String, RuntimeException> throwFor = new java.util.HashMap<>();
         CountDownLatch holdAt;
         String holdCase;
+        /** The case wanders off and does not come back, as a stuck one does. */
+        volatile boolean leaveOffHome;
+        CountingDevice device;
 
         ScriptedRunner() {
             super(null, null, null, null, null, null);
@@ -71,6 +90,7 @@ class BatchRunServiceTest {
                              java.util.function.BooleanSupplier stopRequested,
                              java.util.function.Consumer<Turn> onTurn) {
             ran.add(testCase.name());
+            if (leaveOffHome) device.onHome = false;
             onTurn.accept(new Turn(1, "TAP", "doing " + testCase.name(), null));
             if (testCase.name().equals(holdCase) && holdAt != null) {
                 try {
@@ -125,14 +145,24 @@ class BatchRunServiceTest {
     private final ScriptedRunner runner = new ScriptedRunner();
     private final MemoryFlows flows = new MemoryFlows();
     private final CountingLibrary library = new CountingLibrary();
+    /** With the target repo's home anchor: every case must prove it starts on the home feed. */
+    private final HomeScreenTest.RepoIndex repo = new HomeScreenTest.RepoIndex();
+    {
+        repo.hasProfileIcon = true;
+    }
     private final BatchRunService service = newService();
 
+    {
+        runner.device = device;
+    }
+
     private BatchRunService newService() {
-        BatchRunService built = new BatchRunService(runner, flows, library, device);
+        HomeScreen home = new HomeScreen(device, repo,
+                new com.jar.flowcapture.catalog.MethodCatalogService(), new FlowCaptureProperties());
         // Real timings would make this class take a minute; the behaviour is the same.
-        built.settleTimeoutMs = 400;
-        built.settlePollMs = 5;
-        return built;
+        home.settleTimeoutMs = 400;
+        home.settlePollMs = 5;
+        return new BatchRunService(runner, flows, library, home);
     }
 
     private static RunnerTestCase one(String name) {
@@ -288,5 +318,73 @@ class BatchRunServiceTest {
         assertThrows(IllegalArgumentException.class,
                 () -> service.start(List.of(), TargetArea.GOLD, new AutonomousRunner.Settings()));
         assertNull(service.batch());
+    }
+
+    @Test
+    void aCaseThatCannotBeBroughtHomeIsSkippedSayingWhyAndTheNextIsStillTried() throws Exception {
+        repo.hasProfileIcon = true;
+        // B's restart, back presses and second restart all miss home; C's restart finds it.
+        device.restartsAwayFromHome = 2;
+
+        service.start(three, TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of("A", "C"), runner.ran, "B would have started on the wrong screen");
+        var b = batch.cases().get(1);
+        assertEquals("skipped", b.state());
+        assertNull(b.report());
+        assertTrue(b.note().contains("could not get back to the home screen"), b.note());
+        assertEquals("finished", batch.cases().get(2).state());
+        assertNull(batch.cases().get(2).note(), "a clean start needs no note");
+        assertEquals(List.of("A", "C"), library.saved, "a skipped case leaves nothing to archive");
+    }
+
+    @Test
+    void withNoWayToProveTheHomeFeedNothingRuns() throws Exception {
+        repo.hasProfileIcon = false;
+
+        service.start(List.of(one("A"), one("B")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of(), runner.ran, "strict: a case that cannot prove it starts on home is not run");
+        for (var c : batch.cases()) {
+            assertEquals("skipped", c.state());
+            assertTrue(c.note().contains("no home-screen anchor"), c.note());
+        }
+    }
+
+    @Test
+    void aFirstCaseNotOnTheHomeFeedIsBroughtThereBeforeItRuns() throws Exception {
+        device.onHome = false;
+
+        service.start(List.of(one("A")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertEquals(List.of("A"), runner.ran);
+        assertEquals(1, device.restarts, "restarted to reach home, since it did not start there");
+    }
+
+    @Test
+    void aFirstCaseThatCannotReachTheHomeFeedIsNotRun() throws Exception {
+        device.onHome = false;
+        device.restartsAwayFromHome = 10;
+
+        service.start(List.of(one("A")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of(), runner.ran);
+        assertTrue(batch.cases().get(0).note().contains("could not get back to the home screen"),
+                batch.cases().get(0).note());
+    }
+
+    @Test
+    void thePhoneIsLeftOnTheHomeFeedAfterTheLastCase() throws Exception {
+        runner.leaveOffHome = true;
+
+        service.start(List.of(one("A")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertTrue(device.onHome, "the batch ends on the home feed");
+        assertEquals(1, device.restarts);
     }
 }

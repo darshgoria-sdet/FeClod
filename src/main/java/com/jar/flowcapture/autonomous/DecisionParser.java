@@ -2,12 +2,22 @@ package com.jar.flowcapture.autonomous;
 
 import com.jar.flowcapture.autonomous.ScreenDigestService.ScreenDigest;
 import com.jar.flowcapture.autonomous.ScreenDigestService.ScreenElement;
+import com.jar.flowcapture.catalog.MethodCatalogService;
+import com.jar.flowcapture.catalog.MethodParam;
+import com.jar.flowcapture.catalog.ReusableMethod;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONObject;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Turns the model's reply into an action, or into something to say back to it.
@@ -37,14 +47,16 @@ public class DecisionParser {
 
             {
               "reasoning": "<one sentence on why this action, now>",
-              "action": "TAP" | "INPUT" | "SCROLL" | "BACK" | "ASSERT" | "DONE" | "STUCK",
+              "action": "TAP" | "INPUT" | "SCROLL" | "BACK" | "ASSERT" | "UTILITY" | "DONE" | "FAIL" | "STUCK",
               "nodeId": <the #id from the element list, for TAP, INPUT and ASSERT>,
               "label": "<short human name for the element, for TAP, INPUT and ASSERT>",
               "value": "<text to type, for INPUT>",
               "direction": "UP" | "DOWN"   (for SCROLL),
               "assertKind": "VISIBLE" | "TEXT_EQUALS" | "TEXT_CONTAINS" | "ENABLED"  (for ASSERT),
               "expected": "<expected text, for TEXT_EQUALS and TEXT_CONTAINS>",
-              "testCaseStep": <which numbered test case step this works on>,
+              "method": "<a reusable method's name from the list below, for UTILITY>",
+              "args": { "<argument>": <#id, or "visible text" for an element not on screen yet> }  (for UTILITY),
+              "testCaseStep": <which numbered test case step this works on; always set it on ASSERT>,
               "confidence": "HIGH" | "MEDIUM" | "LOW"
             }
 
@@ -53,12 +65,67 @@ public class DecisionParser {
             - Refer to elements only by the #id shown in the element list. Never invent coordinates.
             - "label" becomes a variable name in generated code, so make it short and descriptive
               of the element, not of the action: "rewards tab", not "tap rewards".
-            - If an element you need is not in the list, SCROLL to look for it before concluding
-              anything. The list only holds what is on screen now.
+            - If an element you need is not in the list, it may be off screen. If you know its text,
+              UTILITY SCROLL_DOWN_UNTIL_VISIBLE finds it in one action; otherwise SCROLL to look.
+              The list only holds what is on screen now.
             - If you cannot see a way forward, answer STUCK with a reason. A wrong guess is worse
               than stopping: it produces a test that looks right and checks nothing.
-            - Answer DONE only when every step of the test case has actually been carried out.
+            - When a step has an "Expected:" result, check it with ASSERT as soon as that step is
+              done, on the element that shows it, with "testCaseStep" set to that step. Use
+              TEXT_EQUALS or TEXT_CONTAINS only for the element's own text; for words that are
+              not its text, ASSERT VISIBLE on the element that carries them.
+            - Text in quotes in an expected result is the copy the screen should show (capitals
+              aside): check the element that shows it. When the app shows the same thing in
+              slightly different words ("INSTANT SAVING" where "Instant Save" is expected), still
+              ASSERT on that element: it is recorded as a soft failure (a copy difference) and
+              you carry on. Do not answer FAIL for wording alone. A wrong number or a missing
+              element is not wording: that is FAIL.
+            - Answer DONE only when every step has actually been carried out and every expected
+              result is marked [checked]. DONE is refused while any is unchecked.
+            - Answer FAIL, with "testCaseStep" and a "reasoning" saying what was expected and what
+              the screen shows instead, when you reached a step and the app visibly did not do
+              what it expects. That is the result the test exists to find, not a failure of
+              yours. STUCK is for when you cannot find the way; FAIL is for when the app is wrong.
             """;
+
+    private final MethodCatalogService catalog;
+
+    public DecisionParser(MethodCatalogService catalog) {
+        this.catalog = catalog;
+    }
+
+    /**
+     * The methods the model may call, rendered for the system prompt.
+     *
+     * Beside the parser for the same reason SCHEMA_INSTRUCTIONS is: what the model is told it
+     * may call and what the parser accepts come from one list, so they cannot drift apart.
+     */
+    public String utilityInstructions() {
+        StringBuilder out = new StringBuilder("""
+                Reusable methods, for "action": "UTILITY". These are the repo's own helpers: a step
+                recorded with one makes the generated test call that helper instead of repeating its
+                logic, so use one whenever it fits. Arguments marked #id take an element from the
+                list; arguments marked "visible text" take the words of an element not on screen yet.
+                """);
+        for (ReusableMethod method : catalog.forAutopilot()) {
+            out.append("- ").append(method.getKind()).append("(")
+                    .append(suppliedParams(method).stream()
+                            .map(p -> p.getName() + (p.isOffScreen() ? ": \"visible text\"" : ": #id"))
+                            .collect(Collectors.joining(", ")))
+                    .append(") — ").append(method.getHumanDescription()).append("\n");
+        }
+        return out.toString();
+    }
+
+    /** A method the autopilot may call, for the runner's own use (switching back at the end of a run). */
+    /** Any catalogued method, including the ones the model may not call itself. */
+    public Optional<ReusableMethod> catalogMethod(ReusableMethod.Kind kind) {
+        return catalog.byKind(kind.name());
+    }
+
+    public Optional<ReusableMethod> autopilotMethod(ReusableMethod.Kind kind) {
+        return catalog.forAutopilot().stream().filter(m -> m.getKind() == kind).findFirst();
+    }
 
     /** Either an action to take, or a sentence to send back to the model. */
     public sealed interface Result {
@@ -86,7 +153,8 @@ public class DecisionParser {
             action = RunnerDecision.Action.valueOf(object.optString("action").trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return new Result.Rejected("\"" + object.optString("action") + "\" is not an action I can take. "
-                    + "Use one of TAP, INPUT, SCROLL, BACK, ASSERT, DONE, STUCK.");
+                    + "Use one of " + Arrays.stream(RunnerDecision.Action.values()).map(Enum::name)
+                    .collect(Collectors.joining(", ")) + ".");
         }
 
         String reasoning = object.optString("reasoning", "").trim();
@@ -104,7 +172,8 @@ public class DecisionParser {
             case BACK -> new Result.Accepted(decision(RunnerDecision.Action.BACK, reasoning,
                     null, null, null, null, null, null, testCaseStep, object));
             case ASSERT -> assertion(digest, reasoning, nodeId, label, expected, testCaseStep, object);
-            case DONE, STUCK -> ending(action, reasoning, object, testCaseStep);
+            case UTILITY -> utility(digest, reasoning, testCaseStep, object);
+            case DONE, STUCK, FAIL -> ending(action, reasoning, object, testCaseStep);
         };
     }
 
@@ -176,6 +245,85 @@ public class DecisionParser {
                 null, null, kind, expected, testCaseStep, object));
     }
 
+    /**
+     * A call to one of the repo's helpers, with every argument checked before anything runs.
+     *
+     * An on-screen argument must name an element the model was actually shown, exactly as TAP's
+     * nodeId must. An off-screen one is words to look for, because a target below the fold has
+     * no #id — that is the whole reason scrollUntilElementFound exists. An argument the method
+     * does not take is refused rather than ignored: a model sending one has misunderstood the
+     * method, and saying so is cheaper than recording a call that does something else.
+     */
+    private Result utility(ScreenDigest digest, String reasoning, Integer testCaseStep, JSONObject object) {
+        String name = object.optString("method", "").trim().toUpperCase(Locale.ROOT);
+        if (name.isBlank()) return missing("method", "UTILITY");
+        Optional<ReusableMethod> found = catalog.forAutopilot().stream()
+                .filter(m -> m.getKind().name().equals(name)).findFirst();
+        if (found.isEmpty()) {
+            return new Result.Rejected("\"" + name + "\" is not a method you can call. Use one of: "
+                    + catalog.forAutopilot().stream().map(m -> m.getKind().name())
+                    .collect(Collectors.joining(", ")) + ".");
+        }
+        ReusableMethod method = found.get();
+        JSONObject args = object.optJSONObject("args");
+        if (args == null) args = new JSONObject();
+
+        Map<String, Integer> onScreen = new LinkedHashMap<>();
+        Map<String, String> offScreen = new LinkedHashMap<>();
+        List<String> takes = new ArrayList<>();
+        for (MethodParam param : suppliedParams(method)) {
+            takes.add(param.getName());
+            if (param.getKind() != MethodParam.Kind.ELEMENT) {
+                // forAutopilot only lists element-taking methods; this is the guard for the day
+                // someone adds one that is not, so it fails loudly instead of recording junk.
+                return new Result.Rejected(name + " takes an argument the autopilot cannot supply yet.");
+            }
+            Object raw = args.opt(param.getName());
+            if (param.isOffScreen()) {
+                if (!(raw instanceof String text) || text.isBlank()) {
+                    return new Result.Rejected(name + " needs \"args\": {\"" + param.getName()
+                            + "\": \"<the visible text of the element to look for>\"}. It is not on "
+                            + "screen yet, so it has no #id — name it by what it says.");
+                }
+                offScreen.put(param.getName(), text.trim());
+            } else {
+                Integer id = idOf(raw);
+                if (id == null) {
+                    return new Result.Rejected(name + " needs \"args\": {\"" + param.getName()
+                            + "\": <the #id of that element in the list>}.");
+                }
+                if (elementOf(digest, id).isEmpty()) return notOnScreen(id, digest);
+                onScreen.put(param.getName(), id);
+            }
+        }
+        for (String key : args.keySet()) {
+            if (!takes.contains(key)) {
+                return new Result.Rejected(name + (takes.isEmpty() ? " takes no arguments" : " takes only " + takes)
+                        + ", not \"" + key + "\".");
+            }
+        }
+
+        var call = new RunnerDecision.UtilityCall(method,
+                Collections.unmodifiableMap(onScreen), Collections.unmodifiableMap(offScreen),
+                catalog.canLeaveTheScreenUnchanged(method.getKind()));
+        return new Result.Accepted(decision(RunnerDecision.Action.UTILITY, reasoning, null, null, null,
+                null, null, null, testCaseStep, object, call));
+    }
+
+    /** The arguments the model fills in: none, for a method whose argument the tool supplies itself. */
+    private static List<MethodParam> suppliedParams(ReusableMethod method) {
+        return method.isAutoResolvedArgs() || method.getParams() == null ? List.of() : method.getParams();
+    }
+
+    /** An element id as a number, or as "12" / "#12" — the list prints them with the hash. */
+    private static Integer idOf(Object raw) {
+        if (raw instanceof Number number) return number.intValue();
+        if (raw instanceof String text && text.trim().matches("#?\\d+")) {
+            return Integer.parseInt(text.trim().replace("#", ""));
+        }
+        return null;
+    }
+
     private Result ending(RunnerDecision.Action action, String reasoning,
                           JSONObject object, Integer testCaseStep) {
         if (reasoning.isBlank()) {
@@ -207,8 +355,17 @@ public class DecisionParser {
                                     String label, String value, RunnerDecision.Direction direction,
                                     RunnerDecision.AssertKind assertKind, String expected,
                                     Integer testCaseStep, JSONObject object) {
+        return decision(action, reasoning, nodeId, label, value, direction, assertKind, expected,
+                testCaseStep, object, null);
+    }
+
+    private RunnerDecision decision(RunnerDecision.Action action, String reasoning, Integer nodeId,
+                                    String label, String value, RunnerDecision.Direction direction,
+                                    RunnerDecision.AssertKind assertKind, String expected,
+                                    Integer testCaseStep, JSONObject object,
+                                    RunnerDecision.UtilityCall utility) {
         return new RunnerDecision(action, reasoning, nodeId, label, value, direction, assertKind,
-                expected, testCaseStep, confidenceOf(object));
+                expected, testCaseStep, confidenceOf(object), utility);
     }
 
     /** An unreadable or absent confidence is treated as LOW, which only ever makes the runner more careful. */

@@ -5,13 +5,17 @@ import lombok.extern.slf4j.Slf4j;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.RequestEntity;
-import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -57,11 +61,25 @@ public class BifrostClient {
      *                    of two identical-looking nodes is actually in front of the user — the
      *                    hierarchy alone cannot say that.
      */
-    public record Message(Role role, String text, String imageBase64) {
+    public record Message(Role role, String text, String imageBase64, List<Attachment> attachments) {
 
         public Message {
             if (role == null) throw new IllegalArgumentException("A message needs a role");
             if (text == null) text = "";
+            attachments = attachments == null ? List.of() : List.copyOf(attachments);
+        }
+
+        public Message(Role role, String text, String imageBase64) {
+            this(role, text, imageBase64, List.of());
+        }
+
+        /**
+         * Several pictures, each with a caption saying what it is ("PRD page 4", "Figma screen:
+         * Coupon applied"). The caption goes right before its picture, so the model can refer to
+         * the picture by name — a stack of unlabelled images is a guessing game.
+         */
+        public static Message userWithAttachments(String text, List<Attachment> attachments) {
+            return new Message(Role.USER, text, null, attachments);
         }
 
         public static Message user(String text) {
@@ -80,6 +98,9 @@ public class BifrostClient {
             return imageBase64 != null && !imageBase64.isBlank();
         }
     }
+
+    /** A captioned picture inside a message. */
+    public record Attachment(String caption, String imageBase64) {}
 
     private final FlowCaptureProperties properties;
     private final RestTemplate restTemplate = new RestTemplate();
@@ -118,13 +139,23 @@ public class BifrostClient {
      * cannot leak turns into each other.
      */
     public String ask(String systemContext, List<Message> conversation, int maxTokens) {
+        return ask(systemContext, conversation, maxTokens, null);
+    }
+
+    /**
+     * @param effort "low", "medium" or "high"; null leaves it to the model. Left alone, the
+     *               model can think silently for over a minute and spend most of the token
+     *               budget doing it, which cuts the answer off. Through Bifrost, effort is the
+     *               setting that is honoured; "thinking": disabled is ignored.
+     */
+    public String ask(String systemContext, List<Message> conversation, int maxTokens, String effort) {
         if (!isEnabled()) {
             throw new IllegalStateException("Bifrost is disabled — set flow-capture.bifrost.enabled=true "
                     + "and provide an API key to use AI-assisted steps");
         }
 
         var bifrost = properties.getBifrost();
-        JSONObject body = buildRequestBody(systemContext, conversation, maxTokens);
+        JSONObject body = buildRequestBody(systemContext, conversation, maxTokens, effort);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -135,10 +166,19 @@ public class BifrostClient {
                 .post(URI.create(bifrost.getBaseUrl() + "/v1/messages"))
                 .headers(headers)
                 .body(body.toString());
+        headers.setAccept(List.of(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_JSON));
 
         try {
-            ResponseEntity<String> response = restTemplate.exchange(request, String.class);
-            return firstTextBlock(new JSONObject(response.getBody()));
+            // Streamed: the gateway drops a connection that sends nothing for about a minute,
+            // and a long answer (a test plan's requirements) takes longer than that to write.
+            // A streamed reply sends as it goes, so the connection is never idle.
+            JSONObject reply = restTemplate.execute(request.getUrl(), HttpMethod.POST,
+                    r -> {
+                        r.getHeaders().putAll(headers);
+                        r.getBody().write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    },
+                    r -> readStream(new BufferedReader(new InputStreamReader(r.getBody(), StandardCharsets.UTF_8))));
+            return firstTextBlock(reply);
         } catch (Exception e) {
             log.warn("Bifrost call failed: {}", e.getMessage());
             throw new IllegalStateException("Bifrost request failed", e);
@@ -150,6 +190,10 @@ public class BifrostClient {
      * network or a key. The shape of this payload is the part that silently goes wrong.
      */
     JSONObject buildRequestBody(String systemContext, List<Message> conversation, int maxTokens) {
+        return buildRequestBody(systemContext, conversation, maxTokens, null);
+    }
+
+    JSONObject buildRequestBody(String systemContext, List<Message> conversation, int maxTokens, String effort) {
         if (conversation == null || conversation.isEmpty()) {
             throw new IllegalArgumentException("Nothing to ask — the conversation is empty");
         }
@@ -169,6 +213,10 @@ public class BifrostClient {
         JSONObject body = new JSONObject();
         body.put("model", properties.getBifrost().getModel());
         body.put("max_tokens", clampTokens(maxTokens));
+        body.put("stream", true);
+        if (effort != null && !effort.isBlank()) {
+            body.put("output_config", new JSONObject().put("effort", effort));
+        }
         body.put("messages", messages);
         if (systemContext != null && !systemContext.isBlank()) {
             body.put("system", systemContext);
@@ -185,16 +233,25 @@ public class BifrostClient {
      */
     private JSONArray contentBlocksFor(Message message) {
         JSONArray content = new JSONArray();
+        for (Attachment attachment : message.attachments()) {
+            if (attachment.imageBase64() == null || attachment.imageBase64().isBlank()) continue;
+            content.put(new JSONObject().put("type", "text").put("text", attachment.caption()));
+            content.put(imageBlock(attachment.imageBase64()));
+        }
         if (message.hasImage()) {
-            content.put(new JSONObject()
-                    .put("type", "image")
-                    .put("source", new JSONObject()
-                            .put("type", "base64")
-                            .put("media_type", "image/png")
-                            .put("data", stripDataUriPrefix(message.imageBase64()))));
+            content.put(imageBlock(message.imageBase64()));
         }
         content.put(new JSONObject().put("type", "text").put("text", message.text()));
         return content;
+    }
+
+    private JSONObject imageBlock(String base64) {
+        return new JSONObject()
+                .put("type", "image")
+                .put("source", new JSONObject()
+                        .put("type", "base64")
+                        .put("media_type", "image/png")
+                        .put("data", stripDataUriPrefix(base64)));
     }
 
     /**
@@ -209,6 +266,79 @@ public class BifrostClient {
     private int clampTokens(int requested) {
         if (requested <= 0) return DEFAULT_MAX_TOKENS;
         return Math.min(requested, MAX_ALLOWED_TOKENS);
+    }
+
+    /**
+     * A streamed reply put back together into the shape of an unstreamed one: content blocks
+     * in order and the stop reason, so everything after this reads one kind of reply.
+     *
+     * A body that is plain JSON rather than events (a gateway answering an error that way, or
+     * one that ignores "stream") is read as it is.
+     */
+    static JSONObject readStream(BufferedReader in) throws java.io.IOException {
+        java.util.TreeMap<Integer, JSONObject> blocks = new java.util.TreeMap<>();
+        java.util.Map<Integer, StringBuilder> texts = new java.util.HashMap<>();
+        String stopReason = null;
+        StringBuilder plain = null;
+        String line;
+        while ((line = in.readLine()) != null) {
+            if (plain != null) {
+                plain.append(line).append('\n');
+                continue;
+            }
+            String trimmed = line.strip();
+            if (trimmed.isEmpty() || trimmed.startsWith("event:") || trimmed.startsWith(":")) continue;
+            if (!trimmed.startsWith("data:")) {
+                plain = new StringBuilder(line).append('\n');
+                continue;
+            }
+            String data = trimmed.substring(5).strip();
+            if (data.isEmpty() || "[DONE]".equals(data)) continue;
+            JSONObject event = new JSONObject(data);
+            switch (event.optString("type")) {
+                case "error" -> {
+                    JSONObject error = event.optJSONObject("error");
+                    throw new IllegalStateException("Bifrost stream error: "
+                            + (error == null ? data : error.optString("type") + ": " + error.optString("message")));
+                }
+                case "content_block_start" -> {
+                    int index = event.optInt("index");
+                    JSONObject block = event.optJSONObject("content_block");
+                    blocks.put(index, new JSONObject().put("type", block == null ? "?" : block.optString("type")));
+                    texts.put(index, new StringBuilder(block == null ? "" : block.optString("text", "")));
+                }
+                case "content_block_delta" -> {
+                    JSONObject delta = event.optJSONObject("delta");
+                    if (delta != null && "text_delta".equals(delta.optString("type"))) {
+                        texts.computeIfAbsent(event.optInt("index"), i -> new StringBuilder())
+                                .append(delta.optString("text"));
+                        blocks.putIfAbsent(event.optInt("index"), new JSONObject().put("type", "text"));
+                    }
+                }
+                case "message_delta" -> {
+                    JSONObject delta = event.optJSONObject("delta");
+                    if (delta != null && !delta.isNull("stop_reason")) stopReason = delta.optString("stop_reason");
+                }
+                default -> {
+                    // message_start, content_block_stop, message_stop, ping: nothing to keep
+                }
+            }
+        }
+        if (plain != null) {
+            JSONObject whole = new JSONObject(plain.toString());
+            if (whole.has("error") && !whole.has("content")) {
+                throw new IllegalStateException("Bifrost error: " + whole.opt("error"));
+            }
+            return whole;
+        }
+        JSONArray content = new JSONArray();
+        blocks.forEach((index, block) -> {
+            if ("text".equals(block.optString("type"))) block.put("text", texts.getOrDefault(index, new StringBuilder()).toString());
+            content.put(block);
+        });
+        JSONObject reply = new JSONObject().put("content", content);
+        if (stopReason != null) reply.put("stop_reason", stopReason);
+        return reply;
     }
 
     /**
@@ -228,6 +358,20 @@ public class BifrostClient {
                 return block.optString("text");
             }
         }
-        throw new IllegalStateException("Bifrost returned a reply with no text in it");
+        // Say what came back instead: "no text" alone cannot tell a refusal from a reply cut
+        // off at the token limit from a gateway that dropped the content.
+        List<String> kinds = new ArrayList<>();
+        for (int i = 0; i < content.length(); i++) {
+            JSONObject block = content.optJSONObject(i);
+            kinds.add(block == null ? "?" : block.optString("type"));
+        }
+        String stop = response.optString("stop_reason", "unknown");
+        String why = switch (stop) {
+            case "refusal" -> " The model declined to answer this request.";
+            case "max_tokens" -> " The reply ran out of tokens before any text.";
+            default -> "";
+        };
+        throw new IllegalStateException("Bifrost returned a reply with no text in it (stop reason " + stop
+                + ", blocks " + kinds + ")." + why);
     }
 }

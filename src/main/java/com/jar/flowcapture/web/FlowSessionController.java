@@ -5,7 +5,6 @@ import com.jar.flowcapture.capture.*;
 import com.jar.flowcapture.catalog.MethodCatalogService;
 import com.jar.flowcapture.catalog.ReusableMethod;
 import com.jar.flowcapture.codegen.*;
-import com.jar.flowcapture.execute.UtilityExecutor;
 import com.jar.flowcapture.mirror.ScreenMirrorService;
 import com.jar.flowcapture.replay.FlowReplayService;
 import com.jar.flowcapture.replay.ReplayGate;
@@ -29,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * REST surface the dashboard talks to: device session lifecycle, recording a flow
@@ -50,7 +50,6 @@ public class FlowSessionController {
     private final TestClassGenerator testClassGenerator;
     private final StyleConformanceChecker styleConformanceChecker;
     private final FileWriterService fileWriterService;
-    private final UtilityExecutor utilityExecutor;
     private final LocatorIndexService locatorIndexService;
     private final FlowReplayService flowReplayService;
     private final ScreenMirrorService screenMirrorService;
@@ -75,7 +74,6 @@ public class FlowSessionController {
                                   TestClassGenerator testClassGenerator,
                                   StyleConformanceChecker styleConformanceChecker,
                                   FileWriterService fileWriterService,
-                                  UtilityExecutor utilityExecutor,
                                   LocatorIndexService locatorIndexService,
                                   FlowReplayService flowReplayService,
                                   ScreenMirrorService screenMirrorService,
@@ -99,7 +97,6 @@ public class FlowSessionController {
         this.testClassGenerator = testClassGenerator;
         this.styleConformanceChecker = styleConformanceChecker;
         this.fileWriterService = fileWriterService;
-        this.utilityExecutor = utilityExecutor;
         this.locatorIndexService = locatorIndexService;
         this.flowReplayService = flowReplayService;
         this.screenMirrorService = screenMirrorService;
@@ -400,7 +397,7 @@ public class FlowSessionController {
             args.getElements().add(new UtilityArgs.ElementTarget(paramName,
                     NameUtils.toFieldName(request.getActionLabel() == null ? "dragged element" : request.getActionLabel()),
                     resolved.candidates(), null));
-            nameElementTargets(flow, method, args);
+            stepRecordingService.prepareUtilityArgs(method, args);
             step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
             step.setActionLabel(method.getHumanDescription());
             step.setUtilityMethodKind(method.getKind().name());
@@ -466,33 +463,14 @@ public class FlowSessionController {
         ReusableMethod method = methodCatalogService.byKind(request.getMethodKind())
                 .orElseThrow(() -> new IllegalArgumentException("Unknown utility method: " + request.getMethodKind()));
 
-        UtilityArgs args = request.getArgs() == null ? new UtilityArgs() : request.getArgs();
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
 
-        // Fill in any argument the tool supplies itself (RETURN_TO_HOME's home-screen anchor)
-        // before naming, so it goes through the same path as a QA-picked element.
-        applyPresetArgs(method, args);
-
-        // Name every element argument and resolve its locators before executing, so a failure
-        // mid-execution still leaves the flow untouched rather than half-recorded.
-        nameElementTargets(flow, method, args);
-
-        if (utilityExecutor.isExecutable(method)) {
-            // Throws on a missing argument or an element that cannot be found. Nothing is
-            // recorded in that case — matching the real methods returning false rather than
-            // generating a call that would not work at playback.
-            utilityExecutor.execute(method, args);
-        }
-
-        RecordedStep step = new RecordedStep();
-        step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
-        step.setActionLabel(method.getHumanDescription());
-        step.setUtilityMethodKind(method.getKind().name());
-        step.setUtilityArgs(args);
-        step.setScreenshotThumbnailBase64(captureThumbnailSafely());
-
-        flow.addStep(step);
-        flowSessionService.persistCurrentState();
+        // Presets, naming, running and appending all live in StepRecordingService, which the
+        // autopilot calls too — so a utility call means the same thing whoever made it. It
+        // throws, recording nothing, when the method cannot run: an element it cannot find,
+        // a missing argument. That matches the real methods returning false rather than
+        // generating a call that would not work at playback.
+        RecordedStep step = stepRecordingService.recordUtility(method, request.getArgs()).step();
 
         return new StepResponse(step, null, buildPreview(flow));
     }
@@ -517,8 +495,7 @@ public class FlowSessionController {
 
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
         UtilityArgs args = request.getArgs() == null ? new UtilityArgs() : request.getArgs();
-        applyPresetArgs(method, args);
-        nameElementTargets(flow, method, args);
+        stepRecordingService.prepareUtilityArgs(method, args);
 
         RecordedStep step = new RecordedStep();
         step.setActionType(RecordedStep.ActionType.UTILITY_CALL);
@@ -622,58 +599,6 @@ public class FlowSessionController {
         return methodCatalogService.insertableWaits();
     }
 
-    /**
-     * Supplies the element argument for a method pinned to a known repo locator, so QA gets a
-     * one-click button instead of re-describing the same element every recording.
-     *
-     * The resolved target carries reusedFrom, which is the whole point: the generated code
-     * calls homeScreenLocators.getProfileIcon() rather than redeclaring a fifth copy of that
-     * locator in this flow's own Locators class.
-     */
-    private void applyPresetArgs(ReusableMethod method, UtilityArgs args) {
-        if (!method.isAutoResolvedArgs()) return;
-        if (!args.elementsFor("element").isEmpty()) return;
-
-        String cls = method.getPresetLocatorClass();
-        String field = method.getPresetLocatorField();
-        var declared = locatorIndexService.findDeclared(cls, field);
-        if (declared.isEmpty()) {
-            // The index is rebuilt per flow, but the repo is a live working copy — one retry
-            // covers the case where the file appeared after this flow started.
-            locatorIndexService.refresh();
-            declared = locatorIndexService.findDeclared(cls, field);
-        }
-        var found = declared.orElseThrow(() -> new IllegalArgumentException(
-                cls + "." + field + " was not found in the target repo's locaters/ tree — it may have been "
-                        + "renamed or moved. Use \"navigateBackUntilElementFound\" and pick the element by hand."));
-
-        UtilityArgs.ElementTarget target = new UtilityArgs.ElementTarget();
-        target.setParamName("element");
-        target.setFieldName(found.ref().getFieldName());
-        target.setCandidateLocators(found.candidates());
-        target.setReusedFrom(found.ref());
-        args.getElements().add(target);
-    }
-
-    /**
-     * Gives each element argument a Java field name and, where the locator already exists in
-     * the repo, attaches that reference so codegen calls through the existing class instead of
-     * declaring the element again.
-     */
-    private void nameElementTargets(RecordedFlow flow, ReusableMethod method, UtilityArgs args) {
-        String generating = NameUtils.toClassName(flow.getFlowName()) + "Locators";
-        for (UtilityArgs.ElementTarget target : args.getElements()) {
-            if (target.getFieldName() == null || target.getFieldName().isBlank()) {
-                target.setFieldName(NameUtils.toFieldName(
-                        target.getParamName() == null ? method.getKind().name() : target.getParamName()));
-            }
-            if (target.getReusedFrom() == null) {
-                locatorIndexService.findExisting(target.getCandidateLocators(), generating)
-                        .ifPresent(target::setReusedFrom);
-            }
-        }
-    }
-
     @Data
     public static class UtilityCallRequest {
         private String methodKind;
@@ -743,52 +668,18 @@ public class FlowSessionController {
      */
     @PostMapping("/describe-element")
     public ResolveElementResponse describeElement(@RequestBody DescribeElementRequest request) {
-        List<CandidateLocator> candidates = new ArrayList<>();
-        String value = request.getValue() == null ? "" : request.getValue().trim();
-        if (value.isEmpty()) {
-            throw new IllegalArgumentException("Describe the element by its visible text, resource-id or content-description");
-        }
-
-        switch (request.getKind() == null ? "TEXT" : request.getKind()) {
-            case "RESOURCE_ID" -> candidates.add(new CandidateLocator(
-                    CandidateLocator.Strategy.RESOURCE_ID, value, null));
-            case "CONTENT_DESC" -> candidates.add(new CandidateLocator(
-                    CandidateLocator.Strategy.CONTENT_DESC, value, null));
-            default -> candidates.addAll(textCandidates(value));
-        }
+        // Shared with the autopilot, which describes an off-screen target the same way.
+        ElementDescription.Kind kind = switch (request.getKind() == null ? "TEXT" : request.getKind()) {
+            case "RESOURCE_ID" -> ElementDescription.Kind.RESOURCE_ID;
+            case "CONTENT_DESC" -> ElementDescription.Kind.CONTENT_DESC;
+            default -> ElementDescription.Kind.TEXT;
+        };
+        List<CandidateLocator> candidates = ElementDescription.candidates(kind, request.getValue());
 
         RecordedFlow flow = flowSessionService.requireCurrentFlow();
         String generating = NameUtils.toClassName(flow.getFlowName()) + "Locators";
         return new ResolveElementResponse(candidates,
                 locatorIndexService.findExisting(candidates, generating).orElse(null));
-    }
-
-    /**
-     * Every plausible way a typed label identifies an element, best-first.
-     *
-     * QA types what they can SEE, which is not necessarily what the element exposes. On this
-     * app in particular the visible label is often a Compose content-desc rather than a text
-     * attribute, exact matches miss when the label wraps or carries a suffix ("Offers" inside
-     * "View all offers"), and the capitalisation on screen is a guess. Each of these is a
-     * separate reason a correct-looking description finds nothing, so all of them get a
-     * candidate — and the one that actually matches on the device is promoted to the front
-     * before codegen, so the generated locator is the proven one rather than the first guess.
-     */
-    private List<CandidateLocator> textCandidates(String value) {
-        String escaped = value.replace("\"", "\\\"");
-        List<CandidateLocator> candidates = new ArrayList<>();
-        candidates.add(new CandidateLocator(CandidateLocator.Strategy.EXACT_TEXT_XPATH,
-                "//*[@text=\"" + escaped + "\"]", null));
-        candidates.add(new CandidateLocator(CandidateLocator.Strategy.CONTENT_DESC, value, null));
-        candidates.add(new CandidateLocator(CandidateLocator.Strategy.TEXT_CONTAINS_UIAUTOMATOR,
-                "new UiSelector().textContains(\"" + escaped + "\")", null));
-        candidates.add(new CandidateLocator(CandidateLocator.Strategy.EXACT_TEXT_XPATH,
-                "//*[contains(@content-desc,\"" + escaped + "\")]", null));
-        // Last resort: same substring, ignoring case. Quoted so a label containing regex
-        // metacharacters ("Save ₹500+", "24K gold (live)") matches literally.
-        candidates.add(new CandidateLocator(CandidateLocator.Strategy.TEXT_CONTAINS_UIAUTOMATOR,
-                "new UiSelector().textMatches(\"(?i).*\\\\Q" + escaped + "\\\\E.*\")", null));
-        return candidates;
     }
 
     @Data
@@ -1593,11 +1484,9 @@ public class FlowSessionController {
         if (autonomousRunService.isRunning()) {
             throw new IllegalStateException("A run is already in progress — stop it before starting another");
         }
-        List<String> steps = request.getSteps() == null ? List.of() : request.getSteps().stream()
-                .map(String::trim)
-                .filter(line -> !line.isBlank())
-                .toList();
-        RunnerTestCase testCase = new RunnerTestCase(request.getName(), steps);
+        // Lines as typed: "step => expected result", and "Precondition: ..." for what must
+        // already be true. Plain lines are steps with nothing to check, as before.
+        RunnerTestCase testCase = RunnerTestCase.fromLines(request.getName(), request.getSteps());
 
         locatorIndexService.refresh();
         replayGate.clear();
@@ -1650,9 +1539,9 @@ public class FlowSessionController {
     public Map<String, Object> startBatch(@RequestBody BatchRequest request) {
         List<RunnerTestCase> cases = (request.getCases() == null ? List.<BatchCase>of() : request.getCases())
                 .stream()
-                .map(c -> new RunnerTestCase(c.getName(), c.getSteps() == null ? List.<String>of()
-                        : c.getSteps().stream().map(String::trim).filter(line -> !line.isBlank()).toList()))
-                .filter(c -> c.name() != null && !c.name().isBlank() && !c.steps().isEmpty())
+                .filter(c -> c.getName() != null && !c.getName().isBlank())
+                .map(BatchCase::toTestCase)
+                .flatMap(Optional::stream)
                 .toList();
         if (cases.isEmpty()) {
             throw new IllegalArgumentException("None of those cases had both a name and steps");
@@ -1688,6 +1577,7 @@ public class FlowSessionController {
             Map<String, Object> one = new java.util.LinkedHashMap<>();
             one.put("name", c.name());
             one.put("state", c.state());
+            if (c.note() != null) one.put("note", c.note());
             if (c.report() != null) {
                 one.put("outcome", c.report().outcome().name());
                 one.put("success", c.report().outcome().isSuccess());
@@ -1718,7 +1608,28 @@ public class FlowSessionController {
     @Data
     public static class BatchCase {
         private String name;
+        private List<String> preconditions;
         private List<String> steps;
+        /** One per step, as drafted; blank where a step has nothing to check. */
+        private List<String> expected;
+
+        /**
+         * Blank steps are dropped together with their expected result, so step N keeps the
+         * expectation it was drafted with. Empty when no step is left.
+         */
+        Optional<RunnerTestCase> toTestCase() {
+            List<String> keptSteps = new ArrayList<>();
+            List<String> keptExpected = new ArrayList<>();
+            List<String> rawSteps = steps == null ? List.of() : steps;
+            for (int i = 0; i < rawSteps.size(); i++) {
+                String step = rawSteps.get(i) == null ? "" : rawSteps.get(i).trim();
+                if (step.isEmpty()) continue;
+                keptSteps.add(step);
+                keptExpected.add(expected != null && i < expected.size() ? expected.get(i) : "");
+            }
+            return keptSteps.isEmpty() ? Optional.empty()
+                    : Optional.of(new RunnerTestCase(name, preconditions, keptSteps, keptExpected));
+        }
     }
 
     @GetMapping("/autonomous/status")

@@ -10,4 +10,9 @@ public class DashboardController {
     public String dashboard() {
         return "dashboard";
     }
+
+    @GetMapping("/plans")
+    public String plans() {
+        return "plans";
+    }
 }

@@ -57,6 +57,9 @@ public final class LocatorKey {
             // anonymous child of that container to the same thing. Caught live: a tap on a
             // Compose screen matched DevLocators via the shared nav_host_fragment id.
             case INDEX_BASED, CLASS_NAME_XPATH -> { return null; }
+            // Web locators only ever match web locators: an HTML id that happens to equal a
+            // native resource-id is a different element in a different context.
+            case WEB_ID, WEB_CSS, WEB_XPATH -> { return strategy.name() + ":" + value; }
             default -> { /* fall through to structural parsing below */ }
         }
 
