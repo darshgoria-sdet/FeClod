@@ -1,0 +1,26 @@
+{
+  "name": "flow-capture-studio-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test src/*.test.ts"
+  },
+  "dependencies": {
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@fontsource-variable/anek-devanagari": "^5.3.1",
+    "@fontsource-variable/anek-latin": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  }
+}

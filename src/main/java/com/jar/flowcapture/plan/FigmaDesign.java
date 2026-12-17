@@ -36,6 +36,16 @@ public record FigmaDesign(String fileKey, String nodeId, String name, List<Scree
         notes = notes == null ? List.of() : List.copyOf(notes);
     }
 
+    /** This design with another's screens after its own. */
+    public FigmaDesign plus(FigmaDesign other) {
+        return new FigmaDesign(fileKey, nodeId, name, joined(screens, other.screens), joined(skipped, other.skipped),
+                joined(notes, other.notes));
+    }
+
+    private static <T> List<T> joined(List<T> a, List<T> b) {
+        return java.util.stream.Stream.concat(a.stream(), b.stream()).toList();
+    }
+
     /** The copy of every screen, labelled, for the parts of drafting that do not need pictures. */
     public String asText() {
         StringBuilder out = new StringBuilder();

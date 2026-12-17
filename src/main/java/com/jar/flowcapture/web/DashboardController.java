@@ -15,4 +15,9 @@ public class DashboardController {
     public String plans() {
         return "plans";
     }
+
+    @GetMapping("/setup")
+    public String setup() {
+        return "setup";
+    }
 }

@@ -52,6 +52,23 @@ class AutonomousRunnerTest {
         /** When true, reading the WebView fails, as it does when its page goes away. */
         boolean webBreaks;
         int webScrolls;
+        /** What appears when the screen is scrolled down: a list that continues below the fold. */
+        String belowTheFold;
+        /** 0 at the top; each scroll down moves one screen, up to 1. */
+        int scrolledTo;
+        final List<String> searchScrolls = new ArrayList<>();
+
+        @Override
+        public synchronized void scrollDown() {
+            searchScrolls.add("down");
+            if (belowTheFold != null && scrolledTo < 1) scrolledTo++;
+        }
+
+        @Override
+        public synchronized void scrollUp() {
+            searchScrolls.add("up");
+            if (scrolledTo > 0) scrolledTo--;
+        }
 
         FakeDevice() {
             super(new FlowCaptureProperties());
@@ -107,10 +124,13 @@ class AutonomousRunnerTest {
                         %s
                       </android.widget.FrameLayout>
                     </hierarchy>
-                    """.formatted(version, showsWebView
+                    """.formatted(version, (showsWebView
                     ? "<android.webkit.WebView class=\"android.webkit.WebView\" resource-id=\"\" content-desc=\"\" text=\"\" "
                       + "bounds=\"[0,500][1080,2400]\" clickable=\"false\" enabled=\"true\"/>"
-                    : "");
+                    : "") + (scrolledTo > 0 && belowTheFold != null
+                    ? "<android.widget.TextView class=\"android.widget.TextView\" resource-id=\"\" content-desc=\"\" text=\""
+                      + belowTheFold + "\" bounds=\"[40,1800][1040,1900]\" clickable=\"true\" enabled=\"true\"/>"
+                    : ""));
         }
 
         @Override
@@ -323,6 +343,23 @@ class AutonomousRunnerTest {
             return replies.isEmpty() ? last : replies.poll();
         }
 
+        /** Null means there is no cheaper model. */
+        Deque<String> quickReplies;
+        int quickAsked;
+        RuntimeException quickThrows;
+
+        @Override
+        public boolean hasQuick() {
+            return quickReplies != null;
+        }
+
+        @Override
+        public String respondQuickly(String systemContext, List<BifrostClient.Message> conversation, int maxTokens) {
+            quickAsked++;
+            if (quickThrows != null) throw quickThrows;
+            return quickReplies.poll();
+        }
+
         @Override
         public boolean isAvailable() {
             return available;
@@ -346,6 +383,7 @@ class AutonomousRunnerTest {
         settings.setSettlePollMs(1);
         // The tests below are about the turns between; home-to-home has its own tests.
         settings.setHomeToHome(false);
+        settings.setSearchBeforeFail(false);
     }
 
     private static String scroll(String direction) {
@@ -854,7 +892,8 @@ class AutonomousRunnerTest {
         assertTrue(system.contains("- SWITCH_TO_WEBVIEW()"), system);
         // Nothing this tool cannot do on its own, and nothing that would end the run.
         assertFalse(system.contains("COMPLETE_PHONEPE_PAYMENT"), system);
-        assertFalse(system.contains("CLOSE_APP"), system);
+        assertTrue(system.contains("- CLOSE_APP() — Closes the app and opens it again"), system);
+        assertFalse(system.contains("OPEN_APP"), system);
     }
 
     @Test
@@ -893,8 +932,8 @@ class AutonomousRunnerTest {
         assertTrue(report.reason().contains("the expected result was checked on screen"), report.reason());
         String afterRefusal = model.seen.get(2).get(0).text();
         assertTrue(afterRefusal.contains("Not done: step 2 expects \"The button reads Next\""), afterRefusal);
-        String afterCheck = model.seen.get(3).get(0).text();
-        assertTrue(afterCheck.contains("Expected: The button reads Next  [checked]"), afterCheck);
+        assertEquals(3, model.seen.size(), "all done and checked: there is nothing left to ask");
+        assertEquals(3, report.modelCalls());
     }
 
     /**
@@ -930,7 +969,153 @@ class AutonomousRunnerTest {
         assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
         assertEquals(List.of("step 2: expected \"Next Step\", the screen shows \"Next\""), report.softFailures());
         assertTrue(report.reason().contains("Copy differs from the test case"), report.reason());
-        assertTrue(model.seen.get(2).get(0).text().contains("soft failure"), "the model is told and carries on");
+        assertTrue(report.turns().get(1).note().contains("soft failure"), report.turns().toString());
+    }
+
+    /** The model checks the text itself: "Next Step" expected, "Next" on screen. */
+    @Test
+    void aTextCheckThatDiffersOnlyInCopyIsRecordedAgainstTheScreenAndPasses() {
+        RunnerTestCase plain = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The button reads Next Step"));
+        model.say(tapNext(), check("TEXT_EQUALS", "Next Step", 2), DONE);
+
+        var report = runner().run(plain, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        assertEquals(List.of("step 2: expected \"Next Step\", the screen shows \"Next\""), report.softFailures());
+        RecordedStep checked = recorder.steps.stream().filter(st -> st.getAssertion() != null).reduce((a, b) -> b).orElseThrow();
+        assertEquals("Next", checked.getAssertion().getExpected(), "the generated test checks what is there");
+    }
+
+    @Test
+    void aDifferentNumberIsStillAFailureNotACopyIssue() {
+        RunnerTestCase plain = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The button reads Next 2"));
+        model.say(tapNext(), check("TEXT_EQUALS", "Next 2", 2), DONE, DONE, DONE);
+
+        var report = runner().run(plain, settings);
+
+        assertNotEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        assertEquals(List.of(), report.softFailures());
+    }
+
+    /**
+     * C19 on the phone: the expected result quotes the copy and the model checks the text.
+     * The check was refused, twice, and the case FAILED on wording alone.
+     */
+    @Test
+    void aTextCheckOnQuotedCopyThatDiffersIsASoftFailureAndPasses() {
+        for (String kind : List.of("TEXT_EQUALS", "TEXT_CONTAINS")) {
+            setUp();
+            RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                    List.of("Tap Next", "Look at the button"), List.of("", "The \"Next Step\" button is visible"));
+            model.say(tapNext(), check(kind, "Next Step", 2), DONE);
+
+            var report = runner().run(quoted, settings);
+
+            assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), kind + ": " + report.reason());
+            assertEquals(List.of("step 2: expected \"Next Step\", the screen shows \"Next\""), report.softFailures(), kind);
+            assertTrue(report.turns().get(1).note().contains("soft failure"), kind);
+        }
+    }
+
+    @Test
+    void aFailOverWordingAloneIsTurnedBackIntoASoftCheck() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"Next Step\" button is visible"));
+        String fail = "{\"action\":\"FAIL\",\"testCaseStep\":2,\"reasoning\":\"it reads Next, not Next Step\"}";
+        model.say(tapNext(), fail, check("VISIBLE", null, 2), DONE);
+
+        var report = runner().run(quoted, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome(), report.reason());
+        String told = model.seen.get(2).get(0).text();
+        assertTrue(told.contains("Not a FAIL: step 2 differs only in copy"), told);
+        assertEquals(1, report.softFailures().size());
+    }
+
+    @Test
+    void aRealFailIsStillAFail() {
+        RunnerTestCase quoted = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Look at the button"), List.of("", "The \"Continue\" button is visible"));
+        String fail = "{\"action\":\"FAIL\",\"testCaseStep\":2,\"reasoning\":\"there is no Continue button\"}";
+        model.say(tapNext(), fail);
+
+        var report = runner().run(quoted, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome());
+    }
+
+    // --- search before a FAIL ---
+
+    private static final String FAIL_STEP_2 =
+            "{\"action\":\"FAIL\",\"testCaseStep\":2,\"reasoning\":\"no locked coupon on screen\"}";
+
+    /** C35: the locked coupon was below the fold of an expanded list the run never scrolled. */
+    @Test
+    void aFailFirstSearchesTheScreenDownAndUpAndSaysWhatIsBelow() {
+        settings.setSearchBeforeFail(true);
+        device.belowTheFold = "Apply locked coupon";
+        RunnerTestCase coupon = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next", "Tap Apply on a greyed-out coupon"), List.of("", "The \"Apply locked coupon\" card is visible"));
+        model.say(tapNext(), FAIL_STEP_2, FAIL_STEP_2);
+
+        var report = runner().run(coupon, settings);
+
+        String told = model.seen.get(2).get(0).text();
+        assertTrue(told.contains("Before a FAIL or STUCK the whole screen is searched"), told);
+        assertTrue(told.contains("Further down: \"Apply locked coupon\""), told);
+        assertTrue(told.contains("is down there"), told);
+        assertEquals("down", device.searchScrolls.get(0));
+        assertTrue(device.searchScrolls.contains("up"), "and back to the top: " + device.searchScrolls);
+        assertEquals(0, device.scrolledTo, "the screen is left as it was");
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome(), "the second FAIL, after the search, stands");
+    }
+
+    @Test
+    void aSecondFailOnTheSameScreenIsNotSearchedAgain() {
+        settings.setSearchBeforeFail(true);
+        model.say(tapNext(), FAIL_STEP_2, FAIL_STEP_2);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome());
+        String told = model.seen.get(2).get(0).text();
+        assertTrue(told.contains("Nothing new was further down"), told);
+        assertEquals(3, model.seen.size(), "one search, then the FAIL ended it");
+    }
+
+    @Test
+    void afterTheModelActsTheNextFailIsSearchedAgain() {
+        settings.setSearchBeforeFail(true);
+        model.say(tapNext(), FAIL_STEP_2, tapNext(), FAIL_STEP_2, FAIL_STEP_2);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.FAILED, report.outcome());
+        String last = model.seen.get(model.seen.size() - 1).get(0).text();
+        int searches = last.split("Before a FAIL or STUCK the whole screen is searched", -1).length - 1;
+        assertEquals(2, searches, "a new screen is a new search: " + last);
+    }
+
+    /** C35 again: the model gave up as STUCK instead, and skipped the search. */
+    @Test
+    void givingUpAsStuckIsSearchedFirstToo() {
+        settings.setSearchBeforeFail(true);
+        device.belowTheFold = "View all offers";
+        String stuck = "{\"action\":\"STUCK\",\"reasoning\":\"cannot find the offers\"}";
+        model.say(tapNext(), stuck, stuck);
+
+        var report = runner().run(testCase, settings);
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, report.outcome());
+        String told = model.seen.get(2).get(0).text();
+        assertTrue(told.contains("Further down: \"View all offers\""), told);
+    }
+
+    @Test
+    void searchingIsOnByDefault() {
+        assertTrue(new AutonomousRunner.Settings().isSearchBeforeFail());
     }
 
     @Test
@@ -993,15 +1178,26 @@ class AutonomousRunnerTest {
 
     @Test
     void textIsComparedExactlyAsTheGeneratedTestWill() {
-        // getText() equality is case-sensitive; "next" passing here would fail in CI.
-        model.say(tapNext(), check("TEXT_EQUALS", "next", 2), check("TEXT_CONTAINS", "ex", 2), DONE);
+        // getText() equality is case-sensitive, so "next" would fail in CI: the check is recorded
+        // against the exact "Next" on screen. Capitals are styling, so that is no soft failure.
+        model.say(tapNext(), check("TEXT_EQUALS", "next", 2), DONE);
 
         var report = runner().run(withExpectation, settings);
 
         assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
-        String afterWrongCase = model.seen.get(2).get(0).text();
-        assertTrue(afterWrongCase.contains("#2 reads \"Next\", so that check does not hold (it must match exactly)"),
-                afterWrongCase);
+        assertEquals("Next", recorder.steps.get(0).getAssertion().getExpected());
+        assertEquals(List.of(), report.softFailures());
+    }
+
+    @Test
+    void textThatIsNotThereAtAllIsStillRefused() {
+        model.say(tapNext(), check("TEXT_EQUALS", "Retry", 2), check("TEXT_CONTAINS", "ex", 2), DONE);
+
+        var report = runner().run(withExpectation, settings);
+
+        assertEquals(AutonomousRunner.Outcome.DONE, report.outcome());
+        String afterWrong = model.seen.get(2).get(0).text();
+        assertTrue(afterWrong.contains("#2 reads \"Next\", so that check does not hold (it must match exactly)"), afterWrong);
         assertEquals("ex", recorder.steps.get(0).getAssertion().getExpected(), "only the check that held");
     }
 
@@ -1155,6 +1351,15 @@ class AutonomousRunnerTest {
         assertTrue(model.seen.get(1).get(0).text().contains("already in the native app"));
     }
 
+    @Test
+    void closingTheAppOpensItAgainAndWaitsSoTheGeneratedTestDoesToo() {
+        model.say(utility("CLOSE_APP", "{}"), DONE);
+
+        runner().run(testCase, settings);
+
+        assertEquals(List.of("CLOSE_APP", "OPEN_APP", "WAIT_FOR_SECONDS"), kinds());
+    }
+
     // --- staging payment mock -------------------------------------------------------------
 
     private RunnerTestCase paying() {
@@ -1261,5 +1466,145 @@ class AutonomousRunnerTest {
 
         assertTrue(recorder.steps.stream().noneMatch(st -> "CHANGE_PAYMENT_STATUS".equals(st.getUtilityMethodKind())));
         assertFalse(model.seen.get(0).get(0).text().contains("Payments are mocked"));
+    }
+
+    // --- doing without the model ----------------------------------------------------------
+
+    @Test
+    void theSameCaseRunAgainAsksTheModelNothing() {
+        RunnerTestCase plain = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Tap Next"), List.of("The \"Next\" button is visible"));
+        String tap = "{\"action\":\"TAP\",\"nodeId\":2,\"label\":\"next cta\",\"reasoning\":\"r\",\"testCaseStep\":1,\"stepDone\":true}";
+        model.say(tap);
+        AutonomousRunner runner = runner();
+
+        var first = runner.run(plain, settings);
+        assertEquals(AutonomousRunner.Outcome.DONE, first.outcome(), first.reason());
+        assertEquals(1, first.modelCalls(), "the check and the end needed no model");
+
+        var second = runner.run(plain, settings);
+        assertEquals(AutonomousRunner.Outcome.DONE, second.outcome(), second.reason());
+        assertEquals(0, second.modelCalls());
+        assertEquals(2, second.remembered(), "the tap and the check");
+        assertEquals(2, second.stepsRecorded() + first.stepsRecorded(), "both runs record the tap, so a test can be generated from either");
+        assertEquals(List.of("next cta@540,160", "next cta@540,160"), device.taps);
+    }
+
+    @Test
+    void aResultAlreadyOnScreenDoesNotEndACaseWhoseStepsAreNotDone() {
+        RunnerTestCase two = new RunnerTestCase("Next Flow", List.of(),
+                List.of("Enter 500 in the amount field", "Tap Next"), List.of("", "The button reads Next"));
+        model.say(check("VISIBLE", null, 2), "{\"action\":\"STUCK\",\"reasoning\":\"no\"}");
+
+        assertEquals(AutonomousRunner.Outcome.STUCK, runner().run(two, settings).outcome());
+    }
+
+    @Test
+    void aRefusedKeyIsItsOwnEndingSoABatchCanStop() {
+        model.throwThis = new BifrostClient.RefusedException("The AI budget of your Bifrost key is used up", null);
+        var report = runner().run(testCase, settings);
+        assertEquals(AutonomousRunner.Outcome.MODEL_REFUSED, report.outcome());
+        assertTrue(report.reason().contains("budget"), report.reason());
+    }
+
+    /** The Pause page's video clock and the live gold price: still screens with a digit ticking. */
+    @Test
+    void aTickingClockDoesNotHoldUpTheRun() {
+        settings.setSettleTimeoutMs(4_000);
+        settings.setSettlePollMs(5);
+        FakeDevice ticking = new FakeDevice() {
+            private int reads;
+
+            @Override
+            public synchronized String capturePageSource() {
+                return super.capturePageSource().replace("text=\"Next\"", "text=\"Next 0:" + (10 + reads++) + "\"");
+            }
+        };
+        device = ticking;
+        recorder = new FakeRecorder(ticking);
+        model.say(tapNext(), DONE);
+
+        long started = System.currentTimeMillis();
+        assertTrue(runner().run(testCase, settings).isSuccess());
+        assertTrue(System.currentTimeMillis() - started < 2_000, "it waited for the clock to stop");
+    }
+
+    @Test
+    void thePictureForTheModelIsMadeSmall() throws Exception {
+        var full = new java.awt.image.BufferedImage(1200, 2670, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        var out = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(full, "png", out);
+
+        String small = ModelPicture.of(java.util.Base64.getEncoder().encodeToString(out.toByteArray()));
+
+        var read = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(java.util.Base64.getDecoder().decode(small)));
+        assertEquals(1280, read.getHeight());
+        assertEquals(575, read.getWidth());
+        assertTrue(small.startsWith("/9j/"), "a JPEG");
+        assertEquals("not a picture", ModelPicture.of("not a picture"));
+        assertNull(ModelPicture.of(null));
+    }
+
+    // --- the cheaper model ------------------------------------------------------------------
+
+    private void quickSays(String... replies) {
+        settings.setCheaperFirst(true);
+        model.quickReplies = new ArrayDeque<>(List.of(replies));
+    }
+
+    @Test
+    void simpleStepsAreLeftToTheCheaperModelAndTheEndIsNot() {
+        quickSays(tapNext(), DONE);
+        model.say(DONE);
+
+        var report = runner().run(testCase, settings);
+
+        assertTrue(report.isSuccess(), report.reason());
+        assertEquals(1, model.seen.size(), "only the end was asked of the usual model");
+        assertEquals(1, report.quickCalls());
+        assertEquals(3, report.modelCalls());
+    }
+
+    @Test
+    void aFailIsTheUsualModelsWordOnly() {
+        quickSays("{\"action\":\"FAIL\",\"testCaseStep\":1,\"reasoning\":\"looks broken\"}", DONE);
+        model.say(tapNext(), DONE);
+
+        assertTrue(runner().run(testCase, settings).isSuccess(), "the cheaper model's FAIL was not taken");
+    }
+
+    @Test
+    void aCheckThatNeedsJudgementIsTheUsualModelsAndQuotedCopyIsNot() {
+        RunnerTestCase judged = new RunnerTestCase("Next Flow", List.of(), List.of("Look"), List.of("The button is disabled"));
+        quickSays(check("VISIBLE", null, 1));
+        model.say("{\"action\":\"FAIL\",\"testCaseStep\":1,\"reasoning\":\"it is enabled\"}");
+        settings.setSearchBeforeFail(false);
+        assertEquals(AutonomousRunner.Outcome.FAILED, runner().run(judged, settings).outcome());
+
+        setUp();
+        RunnerTestCase wrongCopy = new RunnerTestCase("Next Flow", List.of(), List.of("Look"), List.of("\"Next Step\" is visible"));
+        quickSays(check("VISIBLE", null, 1));
+        runner().run(wrongCopy, settings);
+        assertFalse(model.seen.isEmpty(), "the element does not show the copy, so the usual model decides");
+    }
+
+    @Test
+    void theCheaperModelIsNotUsedUnlessAskedFor() {
+        quickSays(tapNext());
+        settings.setCheaperFirst(false);
+        model.say(tapNext(), DONE);
+
+        assertTrue(runner().run(testCase, settings).isSuccess());
+        assertEquals(0, model.quickAsked);
+    }
+
+    @Test
+    void aCheaperModelThatDoesNotAnswerIsTriedOnceAndCostsNothingElse() {
+        quickSays();
+        model.quickThrows = new IllegalStateException("no such model");
+        model.say(tapNext(), DONE);
+
+        assertTrue(runner().run(testCase, settings).isSuccess());
+        assertEquals(1, model.quickAsked);
     }
 }

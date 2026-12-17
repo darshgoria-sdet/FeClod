@@ -4,6 +4,8 @@ import com.jar.flowcapture.capture.FlowSession;
 import com.jar.flowcapture.capture.RecordedFlow;
 import com.jar.flowcapture.codegen.TargetArea;
 import com.jar.flowcapture.library.FlowLibraryService;
+import com.jar.flowcapture.unleash.FlagKeeper;
+import com.jar.flowcapture.unleash.FlagSetting;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -40,6 +42,7 @@ public class BatchRunService {
     private final FlowSession flowSession;
     private final FlowLibraryService library;
     private final HomeScreen homeScreen;
+    private final FlagKeeper flags;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "autonomous-batch");
@@ -51,11 +54,12 @@ public class BatchRunService {
     private volatile AtomicBoolean stopFlag;
 
     public BatchRunService(AutonomousRunner runner, FlowSession flowSession,
-                           FlowLibraryService library, HomeScreen homeScreen) {
+                           FlowLibraryService library, HomeScreen homeScreen, FlagKeeper flags) {
         this.runner = runner;
         this.flowSession = flowSession;
         this.library = library;
         this.homeScreen = homeScreen;
+        this.flags = flags;
     }
 
     /**
@@ -106,6 +110,10 @@ public class BatchRunService {
                         AutonomousRunner.Settings settings, List<CaseResult> results,
                         AtomicBoolean stop) {
         Instant startedAt = batch.startedAt();
+        // Why the flags now set cannot be trusted, for the next case that needs the same ones.
+        String notReflected = null;
+        // The last case proved the home feed as it ended, so a restart would only cost time.
+        boolean endedAtHome = false;
         for (int i = 0; i < cases.size(); i++) {
             RunnerTestCase testCase = cases.get(i);
             if (stop.get()) {
@@ -113,11 +121,39 @@ public class BatchRunService {
                 break;
             }
 
+            boolean flagsChanged;
+            try {
+                flagsChanged = flags.apply(testCase.flags());
+                if (flagsChanged) {
+                    notReflected = null;
+                    flags.settle(stop::get);
+                }
+            } catch (RuntimeException e) {
+                // Run with the wrong flags, the case would pass or fail for the wrong feature.
+                results.set(i, new CaseResult(testCase.name(), CaseResult.SKIPPED, null, "Not run: " + e.getMessage()));
+                publish(results, List.of(), startedAt, false);
+                continue;
+            }
+
+            if (notReflected != null) {
+                results.set(i, new CaseResult(testCase.name(), CaseResult.SKIPPED, null, notReflected));
+                publish(results, List.of(), startedAt, false);
+                continue;
+            }
+
+            // The app reads its flags when it starts, so a change always means a restart.
+            boolean asLeft = (i == 0 || endedAtHome) && !flagsChanged;
+            endedAtHome = false;
+
             // Strict: every case starts on the home feed, the first included. The first is only
             // looked at when it is already there — no restart under the person who just set
             // the phone up — and brought back like any other when it is not.
-            HomeScreen.Arrival arrival = i == 0 ? homeScreen.check() : homeScreen.returnTo();
-            if (i == 0 && arrival.status() != HomeScreen.Status.AT_HOME) arrival = homeScreen.returnTo();
+            HomeScreen.Arrival arrival = asLeft ? homeScreen.check() : homeScreen.returnTo(stop::get);
+            if (asLeft && arrival.status() != HomeScreen.Status.AT_HOME) arrival = homeScreen.returnTo(stop::get);
+            if (stop.get()) {
+                markRemainingSkipped(results, i, startedAt);
+                break;
+            }
             if (arrival.status() != HomeScreen.Status.AT_HOME) {
                 results.set(i, new CaseResult(testCase.name(), CaseResult.SKIPPED, null, arrival.note()));
                 publish(results, List.of(), startedAt, false);
@@ -126,6 +162,15 @@ public class BatchRunService {
                 continue;
             }
             String note = arrival.note();
+            if (flagsChanged) {
+                List<String> signs = testCase.flags().stream().map(FlagSetting::sign).filter(java.util.Objects::nonNull).toList();
+                notReflected = homeScreen.refreshAfterFlagChange(signs, stop::get);
+                if (notReflected != null && !stop.get()) {
+                    results.set(i, new CaseResult(testCase.name(), CaseResult.SKIPPED, null, notReflected));
+                    publish(results, List.of(), startedAt, false);
+                    continue;
+                }
+            }
             if (stop.get()) {
                 markRemainingSkipped(results, i, startedAt);
                 break;
@@ -154,7 +199,20 @@ public class BatchRunService {
             results.set(i, new CaseResult(testCase.name(), CaseResult.FINISHED, report, note));
             archive();
             publish(results, List.copyOf(live), startedAt, false);
+            endedAtHome = settings.isHomeToHome() && (report.outcome() == AutonomousRunner.Outcome.DONE
+                    || report.outcome() == AutonomousRunner.Outcome.FAILED);
+
+            if (report.outcome() == AutonomousRunner.Outcome.MODEL_REFUSED) {
+                // Every case after it would end the same way, after a restart each.
+                for (int rest = i + 1; rest < results.size(); rest++) {
+                    results.set(rest, new CaseResult(results.get(rest).name(), CaseResult.SKIPPED, null,
+                            "Not run: " + report.reason()));
+                }
+                break;
+            }
         }
+        // Also after Stop: the flags are everybody's, not this run's.
+        flags.restoreAll(false);
         leaveOnHome(stop);
         publish(results, List.of(), startedAt, true);
         log.info("Batch finished: {} of {} case(s) passed", batch.passed(), results.size());

@@ -41,6 +41,13 @@ public class HomeScreen {
      */
     long settleTimeoutMs = 20_000;
     long settlePollMs = 1_000;
+    /** For the feed to load again after a pull. */
+    long refreshWaitMs = 4_000;
+    /** A flag change reaches the app late, and how late varies. */
+    long signTimeoutMs = 180_000;
+
+    private static final int REFRESHES = 2;
+    private static final int SCREENS_DOWN = 4;
 
     private final AppiumSessionService appium;
     private final LocatorIndexService locatorIndex;
@@ -84,7 +91,29 @@ public class HomeScreen {
      * on the home screen, back closes it.
      */
     public Arrival returnTo() {
+        return returnTo(() -> false);
+    }
+
+    /** As {@link #returnTo()}, giving up between rungs (and while the app settles) once stopped. */
+    public Arrival returnTo(java.util.function.BooleanSupplier stopped) {
+        this.stopped = stopped;
+        try {
+            return climb(stopped);
+        } finally {
+            this.stopped = () -> false;
+        }
+    }
+
+    /** Asked while waiting, so Stop does not sit out a 20-second settle. */
+    private volatile java.util.function.BooleanSupplier stopped = () -> false;
+
+    private static final Arrival STOPPED = new Arrival(Status.NOT_REACHED, "Stopped by hand.");
+
+    private Arrival climb(java.util.function.BooleanSupplier stopped) {
+        Optional<String> noPhone = connected();
+        if (noPhone.isPresent()) return new Arrival(Status.NOT_REACHED, noPhone.get());
         restart();
+        if (stopped.getAsBoolean()) return STOPPED;
         Optional<Anchor> anchor = anchor();
         if (anchor.isEmpty()) {
             return new Arrival(Status.UNVERIFIED, "Not run: every case must start on the home feed, and there is "
@@ -93,15 +122,21 @@ public class HomeScreen {
         }
         List<By> locators = anchor.get().locators();
         if (visible(locators)) return new Arrival(Status.AT_HOME, null);
+        if (stopped.getAsBoolean()) return STOPPED;
 
         if (backUntilVisible(locators)) {
             return new Arrival(Status.AT_HOME, "The app reopened away from the home screen; pressing back got there.");
         }
 
+        if (stopped.getAsBoolean()) return STOPPED;
         restart();
+        if (stopped.getAsBoolean()) return STOPPED;
         if (visible(locators)) {
             return new Arrival(Status.AT_HOME, "It took a second restart to get back to the home screen.");
         }
+        // The phone can go while all this is tried, and then the home screen is not the news.
+        noPhone = connected();
+        if (noPhone.isPresent()) return new Arrival(Status.NOT_REACHED, noPhone.get());
         return new Arrival(Status.NOT_REACHED, "Not run: could not get back to the home screen. The app was "
                 + "restarted, back was pressed up to " + AppiumSessionService.MAX_ATTEMPTS + " times, and it "
                 + "was restarted again, and " + anchor.get().name() + " never appeared. Starting anyway would "
@@ -113,6 +148,8 @@ public class HomeScreen {
      * left it and restarting the app under them would be a surprise.
      */
     public Arrival check() {
+        Optional<String> noPhone = connected();
+        if (noPhone.isPresent()) return new Arrival(Status.NOT_REACHED, noPhone.get());
         Optional<Anchor> anchor = anchor();
         if (anchor.isEmpty()) return new Arrival(Status.UNVERIFIED, "Not run: every case must start on the home "
                 + "feed, and there is no home-screen anchor to prove it. Clone the target repo (for "
@@ -121,6 +158,93 @@ public class HomeScreen {
         return new Arrival(Status.NOT_REACHED, "This case did not start on the home screen ("
                 + anchor.get().name() + " was not visible), so a failure on its first step may "
                 + "be about where it started rather than about the feature.");
+    }
+
+    /**
+     * After a flag change: refreshes the feed twice, then, when it is known what the change
+     * looks like, keeps refreshing (and now and then restarting) until the feed shows it.
+     *
+     * Call it at home, with the app already restarted.
+     *
+     * @param signs words the feed must show, all of them; empty when nobody said
+     * @return null when the case may start, or why it may not
+     */
+    public String refreshAfterFlagChange(List<String> signs, java.util.function.BooleanSupplier stopped) {
+        long started = System.currentTimeMillis();
+        refresh(REFRESHES, stopped);
+        for (int round = 1; !stopped.getAsBoolean(); round++) {
+            List<String> missing = signs.stream().filter(s -> !feedShows(s, stopped)).toList();
+            if (missing.isEmpty()) {
+                if (!signs.isEmpty()) log.info("The feed shows {} {}s after the restart", signs, (System.currentTimeMillis() - started) / 1000);
+                return null;
+            }
+            if (System.currentTimeMillis() - started >= signTimeoutMs) {
+                return "Not run: the flags were changed, but after " + signTimeoutMs / 1000 + " seconds of refreshing the "
+                        + "home feed still did not show \"" + String.join("\" and \"", missing) + "\".";
+            }
+            if (round % 3 == 0) {
+                Arrival arrival = returnTo(stopped);
+                if (arrival.status() != Status.AT_HOME) return arrival.note();
+            }
+            refresh(1, stopped);
+        }
+        return "Stopped by hand.";
+    }
+
+    private void refresh(int times, java.util.function.BooleanSupplier stopped) {
+        for (int i = 0; i < times && !stopped.getAsBoolean(); i++) {
+            try {
+                // At the top of the feed, a swipe down is a pull to refresh.
+                appium.scrollUp();
+            } catch (Exception e) {
+                log.warn("Could not refresh the home feed: {}", e.getMessage());
+            }
+            rest(refreshWaitMs);
+        }
+    }
+
+    /** Looks down the feed, and goes back to the top whatever it found. */
+    private boolean feedShows(String words, java.util.function.BooleanSupplier stopped) {
+        int down = 0;
+        try {
+            while (true) {
+                if (org.springframework.web.util.HtmlUtils.htmlUnescape(appium.capturePageSource()).contains(words)) return true;
+                if (down == SCREENS_DOWN || stopped.getAsBoolean()) return false;
+                appium.scrollDown();
+                down++;
+                rest(settlePollMs);
+            }
+        } catch (Exception e) {
+            log.warn("Could not read the home feed: {}", e.getMessage());
+            return false;
+        } finally {
+            for (; down > 0; down--) {
+                try {
+                    appium.scrollUp();
+                } catch (Exception e) {
+                    log.debug("Could not scroll back up: {}", e.getMessage());
+                }
+            }
+        }
+    }
+
+    private static void rest(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Why there is no phone to look at, or empty when there is one (reconnecting if Appium dropped it). */
+    private Optional<String> connected() {
+        try {
+            appium.ensureAlive();
+            return Optional.empty();
+        } catch (RuntimeException e) {
+            return Optional.of("Not run: lost the connection to the phone, so where the app is could not be "
+                    + "checked. " + e.getMessage());
+        }
     }
 
     /**
@@ -210,7 +334,7 @@ public class HomeScreen {
     private void waitToSettle() {
         String previous = null;
         long deadline = System.currentTimeMillis() + settleTimeoutMs;
-        while (System.currentTimeMillis() < deadline) {
+        while (System.currentTimeMillis() < deadline && !stopped.getAsBoolean()) {
             try {
                 Thread.sleep(settlePollMs);
                 String now = appium.capturePageSource();

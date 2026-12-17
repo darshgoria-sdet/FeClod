@@ -23,6 +23,21 @@ public interface ModelVoice {
         return respond(systemContext, conversation, maxTokens);
     }
 
+    /** Whether there is a cheaper model for simple questions. */
+    default boolean hasQuick() {
+        return false;
+    }
+
+    /** Asks the cheaper model. */
+    default String respondQuickly(String systemContext, List<BifrostClient.Message> conversation, int maxTokens) {
+        return respond(systemContext, conversation, maxTokens, "low");
+    }
+
+    /** Dollars spent by the current thread so far. */
+    default double spent() {
+        return 0;
+    }
+
     /** True when there is actually something to ask. */
     boolean isAvailable();
 
@@ -44,6 +59,21 @@ public interface ModelVoice {
         @Override
         public String respond(String systemContext, List<BifrostClient.Message> conversation, int maxTokens, String effort) {
             return bifrost.ask(systemContext, conversation, maxTokens, effort);
+        }
+
+        @Override
+        public boolean hasQuick() {
+            return bifrost.quickModel() != null;
+        }
+
+        @Override
+        public String respondQuickly(String systemContext, List<BifrostClient.Message> conversation, int maxTokens) {
+            return bifrost.ask(systemContext, conversation, maxTokens, "low", bifrost.quickModel());
+        }
+
+        @Override
+        public double spent() {
+            return bifrost.spentByThisThread();
         }
 
         @Override

@@ -157,13 +157,36 @@ public class OutputPathService {
         log.info("Output repo set to {}", path);
     }
 
+    /** Why the studio cannot be used yet, or null when the FE repo is in place. */
+    public String repoProblem() {
+        String path = currentPath();
+        if (path == null || path.isBlank()) {
+            return "The FE automation repo is not set. Choose its folder on the Setup page to use this tool.";
+        }
+        if (!Files.isDirectory(Path.of(path))) {
+            return "The FE automation repo is not at " + path + " any more. Choose its folder on the Setup page.";
+        }
+        if (!Files.isDirectory(Path.of(path, "src/main/Java/locaters"))) {
+            return path + " is not the Jar_Frontend_Automation repo (it has no src/main/Java/locaters). "
+                    + "Choose the right folder on the Setup page.";
+        }
+        return null;
+    }
+
+    /** Forgets the repo; the studio is blocked until another is chosen. */
+    public void clearPath() {
+        properties.setTargetRepoPath("");
+        save("");
+        log.info("Output repo cleared");
+    }
+
     /**
      * Advisory, never blocking. A brand-new checkout legitimately has none of these folders
      * yet, and refusing it would be wrong — but silently writing a flow into a repo that is
      * not the automation repo is the failure worth warning about.
      */
     public String warningFor(String path) {
-        if (path == null || path.isBlank()) return "No output repo set.";
+        if (path == null || path.isBlank()) return "No FE repo is set. Recording works, but generated code cannot be saved until you choose one.";
         Path root = Path.of(path);
         if (!Files.isDirectory(root)) return "That path no longer exists — generated files cannot be written.";
         if (!Files.isDirectory(root.resolve("src/main/Java/locaters"))) {
@@ -175,8 +198,9 @@ public class OutputPathService {
 
     /** The three files' exact destinations for an area, so the choice is unambiguous before finishing. */
     public Map<String, String> destinationsFor(TargetArea area) {
-        Path root = Path.of(currentPath());
         Map<String, String> destinations = new LinkedHashMap<>();
+        if (currentPath() == null || currentPath().isBlank()) return destinations;
+        Path root = Path.of(currentPath());
         destinations.put("locators", root.resolve("src/main/Java").resolve(area.getLocatorsRelativePath()).toString());
         destinations.put("page", root.resolve("src/main/Java").resolve(area.getPageRelativePath()).toString());
         destinations.put("test", root.resolve("src/test/java").resolve(area.getTestRelativePath()).toString());
@@ -198,7 +222,7 @@ public class OutputPathService {
                 return;
             }
             recentPaths.remove(path);
-            recentPaths.add(0, path);
+            if (!path.isBlank()) recentPaths.add(0, path);
             while (recentPaths.size() > 6) recentPaths.remove(recentPaths.size() - 1);
             StoredSettings stored = new StoredSettings();
             stored.setTargetRepoPath(path);

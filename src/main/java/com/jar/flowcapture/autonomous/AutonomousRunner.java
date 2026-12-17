@@ -84,6 +84,8 @@ public class AutonomousRunner {
         LEFT_THE_APP,
         /** The model could not be reached, or would not answer in the agreed shape. */
         MODEL_UNAVAILABLE,
+        /** The gateway refuses this key: its budget is used up, or it is not valid. No later case can do better. */
+        MODEL_REFUSED,
         /** Someone pressed stop. */
         CANCELLED;
 
@@ -99,9 +101,18 @@ public class AutonomousRunner {
      * @param softFailures copy that differs from the test case where the feature works: each
      *                     says which step, what was expected and what the screen shows. A run
      *                     can be DONE and still have these; the plan calls that a soft fail.
+     * @param modelCalls   how many times the model was asked
+     * @param remembered   actions and checks done without asking it
+     * @param quickCalls   of the model calls, those where the cheaper model's answer was used
+     * @param dollars      roughly what the calls cost
      */
     public record RunReport(Outcome outcome, String reason, List<Turn> turns, int stepsRecorded,
-                            List<String> softFailures) {
+                            List<String> softFailures, int modelCalls, int remembered,
+                            int quickCalls, double dollars) {
+        public RunReport(Outcome outcome, String reason, List<Turn> turns, int stepsRecorded, List<String> softFailures) {
+            this(outcome, reason, turns, stepsRecorded, softFailures, 0, 0, 0, 0);
+        }
+
         public RunReport(Outcome outcome, String reason, List<Turn> turns, int stepsRecorded) {
             this(outcome, reason, turns, stepsRecorded, List.of());
         }
@@ -125,6 +136,18 @@ public class AutonomousRunner {
          * there. A case that cannot do either does not pass.
          */
         private boolean homeToHome = true;
+        /**
+         * Before a FAIL is accepted, the runner scrolls the screen to the bottom and back to
+         * the top itself and tells the model what was further down. Something "not on screen"
+         * is very often just below the fold — C35 failed on an expanded coupon list it never
+         * scrolled.
+         */
+        private boolean searchBeforeFail = true;
+        /**
+         * Simple steps are asked of the cheaper model. It only ever chooses what to do next:
+         * whether the app is right or wrong is always the usual model's word.
+         */
+        private boolean cheaperFirst;
         /** Off by default: a first run should be watched, not trusted. */
         private boolean stopOnLowConfidence;
         /**
@@ -135,7 +158,7 @@ public class AutonomousRunner {
          */
         private long settleTimeoutMs = 5_000;
         /** How often the screen is re-read while waiting. */
-        private long settlePollMs = 500;
+        private long settlePollMs = 250;
     }
 
     private final AppiumSessionService appium;
@@ -144,10 +167,20 @@ public class AutonomousRunner {
     private final DecisionParser parser;
     private final ModelVoice model;
     private final StepRecordingService recorder;
+    private final StepMemory memory;
 
+    /** Remembers steps only as long as it lives. */
+    AutonomousRunner(AppiumSessionService appium, PageSourceTreeService trees,
+                     ScreenDigestService digests, DecisionParser parser,
+                     ModelVoice model, StepRecordingService recorder) {
+        this(appium, trees, digests, parser, model, recorder, new StepMemory(null));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public AutonomousRunner(AppiumSessionService appium, PageSourceTreeService trees,
                             ScreenDigestService digests, DecisionParser parser,
-                            ModelVoice model, StepRecordingService recorder) {
+                            ModelVoice model, StepRecordingService recorder, StepMemory memory) {
+        this.memory = memory;
         this.appium = appium;
         this.trees = trees;
         this.digests = digests;
@@ -174,6 +207,36 @@ public class AutonomousRunner {
     public RunReport run(RunnerTestCase testCase, Settings settings,
                          java.util.function.BooleanSupplier stopRequested,
                          java.util.function.Consumer<Turn> onTurn) {
+        CaseGuide guide = new CaseGuide(testCase, memory);
+        double before = model.spent();
+        RunReport report = drive(testCase, settings, stopRequested, onTurn, guide);
+        guide.ended(report.outcome());
+        double dollars = model.spent() - before;
+        log.info("{} model call(s), {} of them on the cheaper model, {} action(s) and check(s) without one, about ${}",
+                guide.modelCalls, guide.quickCalls, guide.remembered, String.format(java.util.Locale.ROOT, "%.3f", dollars));
+        return new RunReport(report.outcome(), report.reason(), report.turns(), report.stepsRecorded(),
+                report.softFailures(), guide.modelCalls, guide.remembered, guide.quickCalls, dollars);
+    }
+
+    /**
+     * Whether the cheaper model's answer can be acted on as it is. A choice of what to tap can:
+     * a wrong one shows up as a screen that does not fit, and the usual model takes over. A
+     * verdict cannot, since a wrong one is a bug nobody hears about. The one check it may make
+     * is that quoted copy is on an element that does show it, which the runner can see itself.
+     */
+    private boolean goodEnough(String reply, ScreenDigest digest, RunnerTestCase testCase) {
+        if (!(parser.parse(reply, digest) instanceof DecisionParser.Result.Accepted accepted)) return false;
+        RunnerDecision d = accepted.decision();
+        if (d.endsTheRun() || d.confidence() == RunnerDecision.Confidence.LOW) return false;
+        if (d.action() != RunnerDecision.Action.ASSERT) return true;
+        String expected = expectationOf(testCase, d.testCaseStep());
+        return ExpectedText.isOnlyPresence(expected)
+                && !shownBy(ExpectedText.required(expected), digest, d.nodeId()).isEmpty();
+    }
+
+    private RunReport drive(RunnerTestCase testCase, Settings settings,
+                            java.util.function.BooleanSupplier stopRequested,
+                            java.util.function.Consumer<Turn> onTurn, CaseGuide guide) {
         softFailures = new ArrayList<>();
         if (!model.isAvailable()) {
             return new RunReport(Outcome.MODEL_UNAVAILABLE,
@@ -195,6 +258,10 @@ public class AutonomousRunner {
         // A step with quoted copy is checked only when every phrase has been found.
         java.util.Map<Integer, java.util.Set<String>> found = new java.util.HashMap<>();
         int refusedDones = 0;
+        int refusedCopyFails = 0;
+        // Whether this screen has been searched top to bottom since the model last acted.
+        boolean searched = false;
+        int searches = 0;
         // The direction a scroll last ran out of list in. The first scroll that moves nothing is
         // information; a second into the same end is a stall. Cleared whenever the screen moves.
         RunnerDecision.Direction endReached = null;
@@ -203,6 +270,7 @@ public class AutonomousRunner {
         int noProgress = 0;
         int rejections = 0;
         int recorded = 0;
+        boolean quickWorks = settings.isCheaperFirst() && model.hasQuick();
 
         if (settings.isHomeToHome()) {
             String notHome = recordReturnToHome();
@@ -281,26 +349,70 @@ public class AutonomousRunner {
                 noProgress = 0;
                 endReached = null;
             }
+            if (unchanged) guide.nothingHappened();
+
+            String reply = null;
+            if (web == null && !unchanged) {
+                reply = guide.next(digest, checked, found).orElse(null);
+                // What was expected is not here yet. A look costs under a second, the model several.
+                for (int look = 0; reply == null && guide.anotherLook() && look < EXTRA_LOOKS && pause(settings); look++) {
+                    String now = readScreen();
+                    if (webScreenOf(now) != null) break;
+                    pageSource = now;
+                    pageHash = hashOf(now);
+                    digest = digestOf(now);
+                    reply = guide.next(digest, checked, found).orElse(null);
+                }
+            }
             previousPageHash = pageHash;
+            boolean fromMemory = reply != null;
 
             // One self-contained message per turn, carrying only the screen in front of the
             // model. The prompt already restates the test case and every turn so far, including
             // each turn's warnings and refusals, so resending the conversation only paid again
             // for screens that no longer exist: a full screenshot per past turn, on every turn,
             // which grows with the square of the run's length.
-            List<BifrostClient.Message> request = List.of(BifrostClient.Message.userWithScreenshot(
-                    turnPrompt(testCase, checked, turns, digest, screenNote, web != null), screenshotSafely()));
-
-            String reply;
-            try {
-                reply = model.respond(systemPrompt(), request, 1500);
-            } catch (Exception e) {
-                return report(Outcome.MODEL_UNAVAILABLE, "The model could not be reached: " + e.getMessage(),
-                        turns, recorded);
+            if (!fromMemory) {
+                guide.handOver();
+                List<BifrostClient.Message> request = List.of(BifrostClient.Message.userWithScreenshot(
+                        turnPrompt(testCase, checked, turns, digest, screenNote, web != null),
+                        ModelPicture.of(screenshotSafely())));
+                // Choosing the next tap needs little thought; a turn that just went wrong gets more.
+                boolean troubled = unchanged || rejections > 0 || !turns.isEmpty() && turns.get(turns.size() - 1).note() != null;
+                if (quickWorks && !troubled) {
+                    guide.modelCalls++;
+                    try {
+                        String quick = model.respondQuickly(systemPrompt(), request, 1500);
+                        if (goodEnough(quick, digest, testCase)) {
+                            reply = quick;
+                            guide.quickCalls++;
+                        }
+                    } catch (BifrostClient.RefusedException e) {
+                        return report(Outcome.MODEL_REFUSED, e.getMessage(), turns, recorded);
+                    } catch (Exception e) {
+                        // Not worth a failed case, nor a try on every turn.
+                        log.warn("The cheaper model did not answer, going on without it: {}", e.getMessage());
+                        quickWorks = false;
+                    }
+                }
+                if (reply == null) try {
+                    guide.modelCalls++;
+                    reply = model.respond(systemPrompt(), request, 1500, troubled ? "medium" : "low");
+                } catch (BifrostClient.RefusedException e) {
+                    return report(Outcome.MODEL_REFUSED, e.getMessage(), turns, recorded);
+                } catch (Exception e) {
+                    return report(Outcome.MODEL_UNAVAILABLE, "The model could not be reached: " + e.getMessage(),
+                            turns, recorded);
+                }
             }
 
             DecisionParser.Result result = parser.parse(reply, digest);
             if (result instanceof DecisionParser.Result.Rejected rejected) {
+                if (fromMemory) {
+                    guide.handOver();
+                    lastActionTouchedTheDevice = false;
+                    continue;
+                }
                 if (++rejections >= MAX_CONSECUTIVE_REJECTIONS) {
                     return report(Outcome.MODEL_UNAVAILABLE,
                             "The model would not answer in the agreed shape: " + rejected.feedback(),
@@ -337,6 +449,28 @@ public class AutonomousRunner {
                     lastActionTouchedTheDevice = false;
                     continue;
                 }
+            }
+
+            if (decision.action() == RunnerDecision.Action.FAIL && decision.testCaseStep() != null
+                    && !checked.contains(decision.testCaseStep())) {
+                Optional<String> onlyCopy = onlyACopyDifference(testCase, decision.testCaseStep(), digest);
+                if (onlyCopy.isPresent() && ++refusedCopyFails <= MAX_REPEATS) {
+                    // Copy is never a FAIL. Bounded, so a model that insists still ends the run.
+                    record(turns, new Turn(turn, "FAIL", decision.reasoning(), onlyCopy.get()), onTurn);
+                    lastActionTouchedTheDevice = false;
+                    continue;
+                }
+            }
+
+            boolean givingUp = decision.action() == RunnerDecision.Action.FAIL
+                    || decision.action() == RunnerDecision.Action.STUCK;
+            if (givingUp && settings.isSearchBeforeFail() && !searched && searches < MAX_SEARCHES) {
+                searches++;
+                searched = true;
+                String searchReport = searchTheScreen(digest, web != null, testCase, decision.testCaseStep(), settings);
+                record(turns, new Turn(turn, decision.action().name(), decision.reasoning(), searchReport), onTurn);
+                lastActionTouchedTheDevice = false;
+                continue;
             }
 
             if (decision.endsTheRun()) {
@@ -399,9 +533,26 @@ public class AutonomousRunner {
                     ? ExpectedText.required(expectationOf(testCase, decision.testCaseStep())) : List.of();
             List<String> shown = shownBy(required, digest, decision.nodeId());
             String copyDifference = null;
+            // A text check whose words differ from the screen only as copy does: the check is
+            // recorded against what the screen says, so the generated test passes on it too,
+            // and the difference is reported as a soft failure.
+            RunnerDecision softened = softenTextCheck(decision, digest);
+            if (softened != decision && softened.expected().equalsIgnoreCase(decision.expected().strip())) {
+                decision = softened; // Capitals only: styling, not copy. Check the exact text, say nothing.
+            } else if (softened != decision) {
+                copyDifference = "step " + decision.testCaseStep() + ": expected \"" + decision.expected()
+                        + "\", the screen shows \"" + softened.expected() + "\"";
+                decision = softened;
+            }
+            // Whichever kind of check found it — VISIBLE, or a text check softened above — a
+            // quoted phrase the element shows in other words counts as found: a soft failure,
+            // not a reason to refuse the check. (Missing this for text checks failed C19.)
             if (!required.isEmpty() && shown.isEmpty()) {
-                copyDifference = copyDifference(decision, digest, required);
-                if (copyDifference != null) shown = required;
+                String quoted = copyDifference(decision, digest, required);
+                if (quoted != null) {
+                    shown = required;
+                    if (copyDifference == null) copyDifference = quoted;
+                }
             }
             Performed performed = !required.isEmpty() && shown.isEmpty()
                     ? Performed.refused(quotedTextMissing(testCase, decision, digest, required))
@@ -416,11 +567,13 @@ public class AutonomousRunner {
             // conflating them makes the run report lie about how much it actually recorded.
             // Either way the feedback rides on the turn, which the next prompt replays.
             if (performed.recorded()) recorded++;
+            guide.performed(decision, digest, performed.done(), web != null, fromMemory);
+            if (decision.touchesTheDevice()) searched = false;
             if (decision.action() == RunnerDecision.Action.ASSERT && performed.done()
                     && decision.testCaseStep() != null) {
                 java.util.Set<String> soFar = found.computeIfAbsent(decision.testCaseStep(), k -> new java.util.HashSet<>());
                 soFar.addAll(shown);
-                if (soFar.containsAll(required)) checked.add(decision.testCaseStep());
+                if (soFar.containsAll(required) && checked.add(decision.testCaseStep())) guide.checked(decision.testCaseStep());
             }
             record(turns, new Turn(turn, actionName(decision), decision.reasoning(),
                     performed.feedback()), onTurn);
@@ -599,12 +752,24 @@ public class AutonomousRunner {
 
         try {
             recorder.recordUtility(call.method(), args);
+            if (call.method().getKind() == ReusableMethod.Kind.CLOSE_APP) reopen();
             return Performed.ok();
         } catch (IllegalArgumentException e) {
             // The executor's documented way of saying "could not": an element it did not find,
             // an argument it could not use. Nothing was recorded.
             return Performed.refused(call.method().getKind() + " did not work: " + e.getMessage());
         }
+    }
+
+    /**
+     * The other half of a restart. The wait is recorded too: the generated test needs the app
+     * past its splash screen as much as this run does.
+     */
+    private void reopen() {
+        recorder.recordUtility(parser.catalogMethod(ReusableMethod.Kind.OPEN_APP).orElseThrow(), new UtilityArgs());
+        UtilityArgs wait = new UtilityArgs();
+        wait.getScalars().add(new UtilityArgs.ScalarArg("seconds", "8"));
+        recorder.recordUtility(parser.catalogMethod(ReusableMethod.Kind.WAIT_FOR_SECONDS).orElseThrow(), wait);
     }
 
     /**
@@ -867,12 +1032,15 @@ public class AutonomousRunner {
             prompt.append("Nothing has been done yet. This is the first action.\n\n");
         } else {
             prompt.append("Done so far:\n");
-            for (Turn turn : turns) {
+            for (int i = 0; i < turns.size(); i++) {
+                Turn turn = turns.get(i);
+                // Sent on every turn, so only the latest are told in full.
+                boolean recent = i >= turns.size() - RECENT_TURNS;
                 prompt.append("- ").append(turn.action());
                 if (turn.reasoning() != null && !turn.reasoning().isBlank()) {
-                    prompt.append(" (").append(turn.reasoning()).append(")");
+                    prompt.append(" (").append(recent ? turn.reasoning() : cut(turn.reasoning(), 100)).append(")");
                 }
-                if (turn.note() != null) prompt.append(" [").append(turn.note()).append("]");
+                if (turn.note() != null) prompt.append(" [").append(recent ? turn.note() : cut(turn.note(), 160)).append("]");
                 prompt.append("\n");
             }
             prompt.append("\n");
@@ -889,6 +1057,10 @@ public class AutonomousRunner {
         }
         prompt.append(digest.asPromptText());
         return prompt.toString();
+    }
+
+    private static String cut(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
     private Optional<ScreenElement> elementOf(ScreenDigest digest, Integer nodeId) {
@@ -926,6 +1098,127 @@ public class AutonomousRunner {
 
     /** Copy differences found in the run under way; reset at the start of each run. */
     private List<String> softFailures;
+
+    /** Extra reads of the screen before the model is asked about something that should be on it. */
+    static final int EXTRA_LOOKS = 4;
+    /** Turns retold to the model word for word; earlier ones are shortened. */
+    static final int RECENT_TURNS = 4;
+
+    /** Searches per run: enough for a case that fails on a later screen, bounded for one that will not stop. */
+    static final int MAX_SEARCHES = 3;
+    /** Swipes each way: past this a list is longer than any screen a test case means. */
+    static final int MAX_SEARCH_SCROLLS = 6;
+
+    /**
+     * Scrolls to the bottom of the screen and back to the top, and says what was further down.
+     *
+     * Not recorded: it is the runner looking, not a step of the test. The model hears what is
+     * below, and if what it needs is there it scrolls to it as a step of its own.
+     */
+    private String searchTheScreen(ScreenDigest start, boolean web, RunnerTestCase testCase, Integer step,
+                                   Settings settings) {
+        java.util.Set<String> seen = new java.util.LinkedHashSet<>(labels(start));
+        List<String> below = new ArrayList<>();
+        int down = scrollUntilStill(true, web, settings, seen, below);
+        int up = scrollUntilStill(false, web, settings, null, null);
+
+        StringBuilder out = new StringBuilder("Before a FAIL or STUCK the whole screen is searched: scrolled down ")
+                .append(down).append(down == 1 ? " time" : " times").append(" and back up ").append(up)
+                .append(" to the top, so the screen is as it was. ");
+        if (below.isEmpty()) {
+            out.append("Nothing new was further down. ");
+        } else {
+            out.append("Further down: ").append(below.stream().limit(40).map(l -> "\"" + l + "\"")
+                    .collect(java.util.stream.Collectors.joining(", "))).append(". ");
+            List<String> wanted = step == null ? List.of() : ExpectedText.required(expectationOf(testCase, step));
+            List<String> there = wanted.stream().filter(w -> below.stream().anyMatch(b -> ExpectedText.shows(b, w)
+                    || ExpectedText.similar(b, w))).toList();
+            if (!there.isEmpty()) {
+                out.append("What step ").append(step).append(" expects (\"").append(String.join("\", \"", there))
+                        .append("\") is down there. ");
+            }
+        }
+        return out.append("If what the step needs is further down, SCROLL DOWN to it and carry on. If it is "
+                + "truly not on this screen, answer FAIL (or STUCK) again.").toString();
+    }
+
+    /** Swipes one way until the screen stops changing; collects labels not seen before into {@code into}. */
+    private int scrollUntilStill(boolean down, boolean web, Settings settings, java.util.Set<String> seen,
+                                 List<String> into) {
+        String before = readScreen();
+        int swipes = 0;
+        for (; swipes < MAX_SEARCH_SCROLLS; swipes++) {
+            try {
+                if (web) appium.scrollWebPage(down);
+                else if (down) appium.scrollDown();
+                else appium.scrollUp();
+                Thread.sleep(Math.min(800, settings.getSettleTimeoutMs()));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (RuntimeException e) {
+                log.debug("Scroll while searching failed: {}", e.getMessage());
+                break;
+            }
+            String now = readScreen();
+            if (now == null || now.equals(before)) break;
+            before = now;
+            if (into != null) {
+                WebScreen webNow = webScreenOf(now);
+                ScreenDigest digest = webNow != null ? webNow.digest() : digests.digest(trees.build(now, null, null));
+                for (String label : labels(digest)) if (seen.add(label)) into.add(label);
+            }
+        }
+        return swipes;
+    }
+
+    private static List<String> labels(ScreenDigest digest) {
+        List<String> out = new ArrayList<>();
+        for (ScreenElement e : digest.elements()) {
+            String l = e.text() != null && !e.text().isBlank() ? e.text() : e.contentDesc();
+            if (l != null && !l.isBlank()) out.add(l.strip());
+        }
+        return out;
+    }
+
+    /**
+     * Why a FAIL on this step is only about wording: an element on screen shows every phrase
+     * the step's expected result quotes, in other words. Empty when it is more than that.
+     */
+    private Optional<String> onlyACopyDifference(RunnerTestCase testCase, int step, ScreenDigest digest) {
+        List<String> required = ExpectedText.required(expectationOf(testCase, step));
+        if (required.isEmpty()) return Optional.empty();
+        for (ScreenElement e : digest.elements()) {
+            if (e.centre() == null) continue;
+            String shows = e.text() != null && !e.text().isBlank() ? e.text() : e.contentDesc();
+            if (shows == null || shows.isBlank()) continue;
+            if (required.stream().allMatch(p -> ExpectedText.shows(shows, p) || ExpectedText.similar(shows, p))) {
+                return Optional.of("Not a FAIL: step " + step + " differs only in copy — #" + e.id() + " shows \""
+                        + shows + "\" where the test case says \"" + String.join("\", \"", required) + "\". ASSERT VISIBLE "
+                        + "on #" + e.id() + " with \"testCaseStep\": " + step + "; it is recorded as a soft failure "
+                        + "and the case carries on.");
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * A TEXT_EQUALS or TEXT_CONTAINS that fails only because the copy differs, rewritten to check
+     * the element's actual text; the decision unchanged when it holds or the difference is real.
+     */
+    private RunnerDecision softenTextCheck(RunnerDecision d, ScreenDigest digest) {
+        if (d.action() != RunnerDecision.Action.ASSERT || d.expected() == null || d.expected().isBlank()) return d;
+        if (d.assertKind() != RunnerDecision.AssertKind.TEXT_EQUALS
+                && d.assertKind() != RunnerDecision.AssertKind.TEXT_CONTAINS) return d;
+        Optional<ScreenElement> element = elementOf(digest, d.nodeId());
+        if (element.isEmpty() || element.get().text() == null || element.get().text().isBlank()) return d;
+        String text = element.get().text();
+        boolean holds = d.assertKind() == RunnerDecision.AssertKind.TEXT_EQUALS
+                ? text.equals(d.expected()) : text.contains(d.expected());
+        if (holds || !ExpectedText.similar(text, d.expected())) return d;
+        return new RunnerDecision(d.action(), d.reasoning(), d.nodeId(), d.label(), d.value(), d.direction(),
+                RunnerDecision.AssertKind.TEXT_EQUALS, text, d.testCaseStep(), d.confidence(), d.utility());
+    }
 
     /** "Step 1: expected "Instant Save", the screen shows "INSTANT SAVING"" — or null when not merely a copy difference. */
     private String copyDifference(RunnerDecision decision, ScreenDigest digest, List<String> required) {
@@ -1014,8 +1307,8 @@ public class AutonomousRunner {
      * than a frame of the transition. Gives up at the settle timeout and returns whatever is
      * there; whether "unchanged" means stuck is the caller's judgment, not this method's.
      *
-     * A screen that animates forever (a live price, an auto-advancing carousel) never settles,
-     * and costs the full timeout every turn. That is slow, not wrong.
+     * Digits ticking on an otherwise still screen (a live price, a video's clock) count as still;
+     * waiting for them cost the full timeout on every turn. An auto-advancing carousel still does.
      *
      * @param expectChange false for a helper that proves its own result. Scrolling to something
      *                     already on screen moves nothing, and waiting out the full timeout for a
@@ -1030,13 +1323,13 @@ public class AutonomousRunner {
         }
         if (expectChange && hashOf(source).equals(before)) return source;
 
-        String settledOn = hashOf(source);
+        String settledOn = withoutDigits(source);
         while (System.currentTimeMillis() < deadline) {
             if (!pause(settings)) return source;
             String next = readScreen();
-            if (hashOf(next).equals(settledOn)) return next;
+            if (withoutDigits(next).equals(settledOn)) return next;
             source = next;
-            settledOn = hashOf(next);
+            settledOn = withoutDigits(next);
         }
         return source;
     }
@@ -1109,6 +1402,14 @@ public class AutonomousRunner {
     /** Cheap identity for a screen: if this is unchanged, the device did not move. */
     private String hashOf(String pageSource) {
         return pageSource == null ? "" : Integer.toHexString(pageSource.hashCode()) + ":" + pageSource.length();
+    }
+
+    private static final java.util.regex.Pattern WORDS_ON_SCREEN = java.util.regex.Pattern.compile("(?:text|content-desc)=\"[^\"]*\"");
+
+    /** The screen with the digits taken out of its words. Positions keep theirs: a moving sheet is not still. */
+    private static String withoutDigits(String pageSource) {
+        return pageSource == null ? "" : WORDS_ON_SCREEN.matcher(pageSource)
+                .replaceAll(m -> java.util.regex.Matcher.quoteReplacement(m.group().replaceAll("\\d+", "0")));
     }
 
     private String foregroundWarningSafely() {

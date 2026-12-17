@@ -1,26 +1,28 @@
 package com.jar.flowcapture.config;
 
-import com.jar.flowcapture.codegen.FileWriterService;
+import com.jar.flowcapture.settings.OutputPathService;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Component;
 
 /**
- * Fails fast at boot if flow-capture.target-repo-path is wrong, instead of letting
- * a QA engineer record an entire flow only to lose it when finish() can't write
- * anywhere (FileWriterService used to only check this at write time).
+ * Says at boot when the FE repo is missing. The studio starts anyway, because the repo is chosen
+ * on its Setup page; RepoGate blocks everything else until then.
  */
+@Slf4j
 @Component
 public class StartupValidation implements ApplicationRunner {
 
-    private final FileWriterService fileWriterService;
+    private final OutputPathService outputPath;
 
-    public StartupValidation(FileWriterService fileWriterService) {
-        this.fileWriterService = fileWriterService;
+    public StartupValidation(OutputPathService outputPath) {
+        this.outputPath = outputPath;
     }
 
     @Override
     public void run(ApplicationArguments args) {
-        fileWriterService.validateTargetRepoPathOrThrow();
+        String problem = outputPath.repoProblem();
+        if (problem != null) log.warn("{} http://localhost:8787/setup", problem);
     }
 }

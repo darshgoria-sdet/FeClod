@@ -100,7 +100,7 @@ public class FigmaClient {
     public FigmaDesign readAll(List<FigmaLink> links) {
         if (!isConfigured()) {
             throw new IllegalStateException("No Figma token is set. Create a read-only personal access token in "
-                    + "Figma (Settings > Security) and launch the studio with FIGMA_TOKEN set.");
+                    + "Figma (Settings > Security) and add it on the Setup page.");
         }
         if (links.isEmpty()) throw new IllegalArgumentException("No Figma link to read");
         String fileKey = links.get(0).fileKey();
@@ -220,8 +220,10 @@ public class FigmaClient {
     private String call(String url) {
         try {
             return http.json(url, settings.getToken());
+        } catch (HttpClientErrorException.Unauthorized e) {
+            throw new IllegalStateException("Figma does not accept this token. Put a new one on the Setup page.");
         } catch (HttpClientErrorException.Forbidden e) {
-            throw new IllegalStateException("Figma refused the token. Check FIGMA_TOKEN, and that the account "
+            throw new IllegalStateException("Figma refused the token. Check it on the Setup page, and that the account "
                     + "it belongs to can open this file.");
         } catch (HttpClientErrorException.NotFound e) {
             throw new IllegalArgumentException("Figma has no such file. Check the link.");
@@ -246,7 +248,8 @@ public class FigmaClient {
                 ? " The token's account has a View or Collab seat, which Figma allows only a few API reads a month;"
                 + " a token from an account with a Dev or Full seat avoids this."
                 : "";
-        return new RateLimited("Figma's API limit for this token is used up" + wait + "." + why);
+        return new RateLimited("Figma's API limit for this token is used up" + wait + "." + why
+                + " Or draft a new plan with screenshots of the design instead of the link.");
     }
 
     private void save(String fileKey, String name, byte[] bytes) {

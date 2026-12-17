@@ -44,6 +44,25 @@ final class ExpectedText {
         return out;
     }
 
+    /** Words that only say "it is there", around the quoted copy. */
+    private static final java.util.Set<String> PRESENCE_WORDS = java.util.Set.of((
+            "a an the is are and be on in of at with its both all screen page visible shown displayed appears appear opens "
+            + "header title text label message copy line button buttons cta link tab option options card sheet bottom calendar "
+            + "popup dialog overlay section banner toast tooltip").split(" "));
+
+    /**
+     * Whether finding the quoted phrases on screen is the whole of what this expects. "The
+     * "Buy Now" button is visible" is; "Buy Now" being disabled, selected or above something
+     * needs somebody to judge it.
+     */
+    static boolean isOnlyPresence(String expected) {
+        if (required(expected).isEmpty()) return false;
+        for (String word : QUOTED.matcher(expected).replaceAll(" ").toLowerCase(Locale.ROOT).split("[\\s,.;:]+")) {
+            if (!word.isEmpty() && !PRESENCE_WORDS.contains(word)) return false;
+        }
+        return true;
+    }
+
     /** The required phrases that this element's text or description shows. */
     static List<String> shownBy(List<String> phrases, String text, String contentDesc) {
         List<String> out = new ArrayList<>();

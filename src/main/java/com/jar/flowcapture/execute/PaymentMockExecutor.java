@@ -7,6 +7,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.openqa.selenium.By;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -18,8 +19,9 @@ import java.util.Objects;
  * pending — without anyone at the phone.
  *
  * Same steps, same order, and the repo's own locators (DevLocators, and HomeScreenLocators for
- * the way in and out), read from the target repo rather than copied here. If the Dev Tools
- * screen changes and the repo's locators are fixed, this follows. What it cannot follow is a
+ * the way in and out), read from the target repo when it is there. If the Dev Tools screen
+ * changes and the repo's locators are fixed, this follows. Without the repo, the copies in
+ * builtin-locators are used. What it cannot follow is a
  * change to the steps themselves; that is the one place the two can drift, as with every
  * method UtilityExecutor re-implements.
  */
@@ -30,6 +32,19 @@ public class PaymentMockExecutor {
     static final String DEV = "DevLocators";
     static final String HOME = "HomeScreenLocators";
     private static final int WAIT_SECONDS = 15;
+
+    /**
+     * The profile screen's menu icon, which has no name of its own: the next button after Back.
+     *
+     * Tried before the repo's profileIconHamburger. Measured on the phone over three fresh app
+     * starts: the repo's first path matches only about 5 s after the profile opens and lands on
+     * the profile photo (which opens the same page), its second never matches, and its third, an
+     * index, matches a card on the home screen. This one matches as soon as the profile is open
+     * and never on home.
+     */
+    static final By PROFILE_MENU = By.xpath("//android.view.View[@content-desc='Back Button']"
+            + "/ancestor::android.view.View[@clickable='true'][1]"
+            + "/following-sibling::android.view.View[@clickable='true'][1]");
 
     private final AppiumSessionService appium;
     private final LocatorIndexService index;
@@ -48,8 +63,7 @@ public class PaymentMockExecutor {
         String manual = status(manualPay);
         log.info("Setting payment mock: autopay {}, manual {}", auto, manual);
 
-        tap(HOME, "profileIcon", "open the profile");
-        tap(DEV, "profileIconHamburger", "open the profile menu");
+        openProfileMenu();
         scrollTo(DEV, "open_Dev_Tools");
         tap(DEV, "open_Dev_Tools", "open Dev Tools");
         scrollTo(DEV, "payment_Mocking");
@@ -76,6 +90,20 @@ public class PaymentMockExecutor {
             throw new IllegalArgumentException("The payment mock is set, but the home screen did not come back "
                     + "after pressing back.");
         }
+    }
+
+    private void openProfileMenu() {
+        List<By> menu = new ArrayList<>();
+        menu.add(PROFILE_MENU);
+        menu.addAll(locators(DEV, "profileIconHamburger"));
+
+        tap(HOME, "profileIcon", "open the profile");
+        By hit = appium.findFirstVisible(menu, WAIT_SECONDS);
+        if (hit == null) {
+            throw new IllegalArgumentException("Setting the payment mock failed: could not open the profile menu "
+                    + "(no menu icon beside Back, and " + DEV + ".profileIconHamburger was not on screen).");
+        }
+        appium.clickResolved(hit);
     }
 
     /** The repo's PaymentStatus constants, nothing else: anything else is a typo, not a status. */
@@ -130,8 +158,8 @@ public class PaymentMockExecutor {
 
     private List<By> locators(String className, String field) {
         var declared = index.findDeclared(className, field).orElseThrow(() -> new IllegalArgumentException(
-                "Setting the payment mock needs " + className + "." + field + " from the target repo, and the "
-                        + "locator index does not have it. Check flow-capture.target-repo-path."));
+                "Setting the payment mock needs " + className + "." + field + ", which neither the FE repo "
+                        + "nor this tool's built-in locators have."));
         List<By> all = declared.candidates().stream().map(LocatorBy::toBy).filter(Objects::nonNull).toList();
         if (all.isEmpty()) {
             throw new IllegalArgumentException(className + "." + field + " has no locator this tool can use.");

@@ -56,7 +56,8 @@ public class DecisionParser {
               "expected": "<expected text, for TEXT_EQUALS and TEXT_CONTAINS>",
               "method": "<a reusable method's name from the list below, for UTILITY>",
               "args": { "<argument>": <#id, or "visible text" for an element not on screen yet> }  (for UTILITY),
-              "testCaseStep": <which numbered test case step this works on; always set it on ASSERT>,
+              "testCaseStep": <which numbered test case step this works on; always set it>,
+              "stepDone": true | false   (true when this action is the last one that step needs),
               "confidence": "HIGH" | "MEDIUM" | "LOW"
             }
 
@@ -86,6 +87,9 @@ public class DecisionParser {
               the screen shows instead, when you reached a step and the app visibly did not do
               what it expects. That is the result the test exists to find, not a failure of
               yours. STUCK is for when you cannot find the way; FAIL is for when the app is wrong.
+            - Something not on screen may be below or above it. Before a FAIL is accepted, the
+              screen is scrolled down to the end and back up for you, and you are told what was
+              further down; if what you need is there, scroll to it and carry on.
             """;
 
     private final MethodCatalogService catalog;
@@ -112,12 +116,18 @@ public class DecisionParser {
                     .append(suppliedParams(method).stream()
                             .map(p -> p.getName() + (p.isOffScreen() ? ": \"visible text\"" : ": #id"))
                             .collect(Collectors.joining(", ")))
-                    .append(") — ").append(method.getHumanDescription()).append("\n");
+                    .append(") — ").append(descriptionOf(method)).append("\n");
         }
         return out.toString();
     }
 
-    /** A method the autopilot may call, for the runner's own use (switching back at the end of a run). */
+    /** Called by the autopilot, closing the app is a restart: the runner opens it again itself. */
+    private static String descriptionOf(ReusableMethod method) {
+        return method.getKind() == ReusableMethod.Kind.CLOSE_APP
+                ? "Closes the app and opens it again. Only for a step that says to restart, relaunch or kill the app"
+                : method.getHumanDescription();
+    }
+
     /** Any catalogued method, including the ones the model may not call itself. */
     public Optional<ReusableMethod> catalogMethod(ReusableMethod.Kind kind) {
         return catalog.byKind(kind.name());
@@ -365,7 +375,7 @@ public class DecisionParser {
                                     Integer testCaseStep, JSONObject object,
                                     RunnerDecision.UtilityCall utility) {
         return new RunnerDecision(action, reasoning, nodeId, label, value, direction, assertKind,
-                expected, testCaseStep, confidenceOf(object), utility);
+                expected, testCaseStep, confidenceOf(object), utility, object.optBoolean("stepDone", false));
     }
 
     /** An unreadable or absent confidence is treated as LOW, which only ever makes the runner more careful. */

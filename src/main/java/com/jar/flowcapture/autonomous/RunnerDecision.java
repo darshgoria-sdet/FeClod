@@ -25,6 +25,7 @@ import java.util.Map;
  * @param testCaseStep which numbered step of the test case this is working on, 1-based
  * @param confidence   the model's own read on whether it is sure
  * @param utility      the reusable method to call and its arguments, for UTILITY; null otherwise
+ * @param stepDone     the model says this action is the last its test case step needs
  */
 public record RunnerDecision(
         Action action,
@@ -37,7 +38,14 @@ public record RunnerDecision(
         String expected,
         Integer testCaseStep,
         Confidence confidence,
-        UtilityCall utility) {
+        UtilityCall utility,
+        boolean stepDone) {
+
+    public RunnerDecision(Action action, String reasoning, Integer nodeId, String label, String value,
+                          Direction direction, AssertKind assertKind, String expected, Integer testCaseStep,
+                          Confidence confidence, UtilityCall utility) {
+        this(action, reasoning, nodeId, label, value, direction, assertKind, expected, testCaseStep, confidence, utility, false);
+    }
 
     /**
      * A call to one of the repo's own helpers, with its arguments already checked against the

@@ -1,5 +1,7 @@
 server:
   port: 8787
+  # This laptop only: the studio controls a phone and holds its user's keys.
+  address: 127.0.0.1
 
 spring:
   servlet:
@@ -7,7 +9,8 @@ spring:
       # PRDs exported from Confluence or Google Docs carry their mock-ups as images; the
       # sample Buy Gold PRD is 1.3 MB, over Spring's 1 MB default.
       max-file-size: 25MB
-      max-request-size: 25MB
+      # Up to thirty design screenshots come along with the PRD and the tech docs.
+      max-request-size: 150MB
   thymeleaf:
     cache: false
   web:
@@ -23,18 +26,17 @@ spring:
           no-store: true
 
 flow-capture:
-  # Local clone of Jar_Frontend_Automation that generated files get written into.
-  # Override with --flow-capture.target-repo-path=/abs/path when launching.
-  target-repo-path: "/Users/darshrajeshbhaigoria/Desktop/FE automation/Jar_Frontend_Automation"
+  # Required: local clone of Jar_Frontend_Automation. Everything but the Setup page is blocked
+  # without it. Leave blank here; each person chooses their own on the Setup page.
+  target-repo-path: ""
 
   # Used by "Verify for real", which runs the generated TestNG class through Maven in the
-  # target repo. An absolute path, because the studio is usually started from a desktop app
-  # whose PATH does not include a Homebrew or SDKMAN maven.
-  maven-path: /Users/apple/tools/apache-maven-3.9.16/bin/mvn
+  # target repo. run.sh puts a Maven on the PATH.
+  maven-path: mvn
 
   # The repo compiles with --release 22; the studio itself is pinned to JDK 21 for Lombok.
   # Leave blank to let Maven pick the system default JDK instead of inheriting the pin.
-  test-java-home: /Users/apple/Library/Java/JavaVirtualMachines/temurin-22.0.2/Contents/Home
+  test-java-home: ""
 
   appium:
     server-url: http://127.0.0.1:4723
@@ -81,25 +83,37 @@ flow-capture:
   bifrost:
     enabled: true
     base-url: https://bifrost.myjar.app/anthropic
-    # Never commit a real key. Set via env var FLOW_CAPTURE_BIFROST_KEY at launch time.
+    # Never commit a real key. Each person adds their own on the Setup page (/setup), which
+    # keeps it in ~/.flow-capture-studio/secrets.env; the environment variable also works.
     api-key: ${FLOW_CAPTURE_BIFROST_KEY:}
     # Bifrost routes through Vertex and has no "anthropic" provider, so the id needs the
     # provider prefix: a bare "claude-sonnet-5" comes back as "could not auto resolve a
     # provider". GET /v1/models on the gateway lists what this key is allowed to use.
-    model: vertex/claude-sonnet-5-5
+    model: ${FLOW_CAPTURE_BIFROST_MODEL:vertex/claude-sonnet-5-5}
+    # "Cheaper run" on the plans page asks this one first and keeps the model above for
+    # trouble and for every verdict. Blank hides the option.
+    quick-model: ${FLOW_CAPTURE_BIFROST_QUICK_MODEL:vertex/claude-haiku-5-5}
+    # Dollars a day; only used to warn before a run. Bifrost enforces the real limit.
+    daily-budget: ${FLOW_CAPTURE_BIFROST_DAILY_BUDGET:10}
 
   figma:
     # Read-only personal access token (Figma > Settings > Security > Personal access tokens,
-    # scope "File content: read"). Never commit one: set FIGMA_TOKEN when launching.
+    # scope "File content: read"). Never commit one: add it on the Setup page (/setup).
     token: ${FIGMA_TOKEN:}
     max-screens: 40
     image-scale: 0.75
 
+  unleash:
+    # Optional. Set both on the Setup page (/setup); never commit a token.
+    url: ${UNLEASH_URL:}
+    token: ${UNLEASH_TOKEN:}
+    # The one the Jar staging app uses. Production is refused whatever this says.
+    environment: development
+
   autopilot:
     # Between batch cases the app is restarted and must be PROVEN to be on the home screen
     # before the next case runs. The proof normally comes from the target repo's
-    # HomeScreenLocators.profileIcon. Without that repo, name something only the home screen
-    # shows here (kind: TEXT, RESOURCE_ID or CONTENT_DESC); left blank, cases still run but
-    # each is marked as starting on an unverified screen.
+    # HomeScreenLocators.profileIcon. Without that repo, the copy in builtin-locators is
+    # used. This is a last resort below both (kind: TEXT, RESOURCE_ID or CONTENT_DESC).
     home-anchor:
     home-anchor-kind: CONTENT_DESC

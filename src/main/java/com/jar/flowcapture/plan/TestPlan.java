@@ -1,5 +1,6 @@
 package com.jar.flowcapture.plan;
 
+import com.jar.flowcapture.unleash.FlagSetting;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -28,8 +29,14 @@ public class TestPlan {
 
     private String prdName;
     private String figmaUrl;
+    /** Design pictures a tester uploaded, by file name. */
+    private List<String> screenshots = new ArrayList<>();
+    /** Technical documentation the plan was drafted from, by name. */
+    private List<String> techDocs = new ArrayList<>();
     /** How a tester gets to the feature from the home screen, as QA wrote it. */
     private String entryPath;
+    /** The same way in as steps, put word for word before every case that starts there. */
+    private List<String> entrySteps = new ArrayList<>();
     private List<String> figmaScreens = new ArrayList<>();
     /** Screens past the limit, named so nobody assumes they were read. */
     private List<String> figmaSkipped = new ArrayList<>();
@@ -39,17 +46,36 @@ public class TestPlan {
      * requirements beyond what a plan keeps.
      */
     private List<String> notes = new ArrayList<>();
+    /** Edits the model proposed from a tester's instruction, waiting to be applied; null when none. */
+    private Revision revision;
 
     private List<Requirement> requirements = new ArrayList<>();
     /** Things the PRD leaves undecided. Listed for a person to answer, never guessed. */
     private List<String> openQuestions = new ArrayList<>();
     private List<PlanCase> cases = new ArrayList<>();
+    /** The only flags this plan's cases may touch, as a tester listed them. */
+    private List<Experiment> experiments = new ArrayList<>();
+
+    @Data
+    @NoArgsConstructor
+    public static class Experiment {
+        /** Exactly as in Unleash. */
+        private String name;
+        /** What it is for, in a few words. */
+        private String purpose;
+        /** What the fields of its JSON mean. */
+        private String context;
+        /** The JSON fields a case may change, by path; see JsonRules. Every other one stays. */
+        private List<String> changeable = new ArrayList<>();
+    }
 
     @Data
     @NoArgsConstructor
     public static class Requirement {
         /** R1, R2, ... */
         private String id;
+        /** The part of the feature it belongs to: "Language Overlay - Timeout". */
+        private String module;
         private String text;
         /** Where it came from: "page 9", "Figma: Coupon applied". */
         private String source;
@@ -70,7 +96,14 @@ public class TestPlan {
 
         /** C1, C2, ... */
         private String id;
+        /** Becomes the Java class name. */
         private String name;
+        /** The part of the feature it tests, as a QA sheet groups them. */
+        private String module;
+        /** The case in one sentence: "Verify ..., then ...". */
+        private String title;
+        /** What must be true for it to pass, in a few words. */
+        private String expectedResult;
         private List<String> covers = new ArrayList<>();
         /** The Figma screen it is about, when there is one. */
         private String screen;
@@ -80,6 +113,8 @@ public class TestPlan {
         private List<String> preconditions = new ArrayList<>();
         /** Set when the case reaches a payment; the studio sets the mock before running it. */
         private PaymentMock paymentMock;
+        /** Unleash flags the studio sets before the case and puts back after the run. */
+        private List<FlagSetting> flags = new ArrayList<>();
         private List<String> steps = new ArrayList<>();
         /** One per step; blank where a step has nothing to check. */
         private List<String> expected = new ArrayList<>();
@@ -145,8 +180,13 @@ public class TestPlan {
         private boolean success;
         private String reason;
         private int stepsRecorded;
+        /** How many times the model was asked, and how much was done without it. */
+        private int modelCalls;
+        private int remembered;
+        private int quickCalls;
+        private double dollars;
         private String finishedAt;
-        /** Copy differences in a run where the feature worked: a soft fail, not a fail. */
+        /** Copy differences in a run where the feature worked: soft failures, noted, and the case passes. */
         private List<String> softFailures = new ArrayList<>();
     }
 
@@ -161,12 +201,42 @@ public class TestPlan {
         static CaseStatus of(RunResult run) {
             if (run == null || run.getOutcome() == null) return NOT_RUN;
             return switch (run.getOutcome()) {
-                case "DONE" -> run.getSoftFailures() == null || run.getSoftFailures().isEmpty() ? PASS : SOFT_FAIL;
+                // Copy differences are soft failures: noted on the run, and the case still passes.
+                case "DONE" -> PASS;
                 case "FAILED" -> FAIL;
                 case "SKIPPED" -> SKIPPED;
+                // Stopped by hand: nobody learned anything about the app.
+                case "CANCELLED" -> NOT_RUN;
                 default -> BLOCKED;
             };
         }
+    }
+
+    /**
+     * "The Buy Gold button is now called Save Instantly" turned into edits to the cases it
+     * affects. Proposed, never applied on its own: a person reads each before and after.
+     */
+    @Data
+    @NoArgsConstructor
+    public static class Revision {
+        public enum State { WORKING, READY, FAILED }
+
+        private State state;
+        private String instruction;
+        /** Progress while working; why, when it failed. */
+        private String message;
+        private String startedAt;
+        private List<CaseChange> changes = new ArrayList<>();
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class CaseChange {
+        private String caseId;
+        /** One line: what changed and why. */
+        private String why;
+        /** The whole case as it would be; id, coverage and results are kept from the current one. */
+        private PlanCase after;
     }
 
     @Data

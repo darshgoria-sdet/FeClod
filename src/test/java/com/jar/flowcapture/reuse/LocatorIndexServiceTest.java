@@ -155,4 +155,31 @@ class LocatorIndexServiceTest {
 
         assertTrue(existing.isEmpty(), "same words, different context, different element");
     }
+
+    @Test
+    void withoutTheRepoTheLocatorsAPlanNeedsStillResolve() {
+        LocatorIndexService noRepo = new LocatorIndexService(new FlowCaptureProperties());
+        noRepo.refresh();
+
+        assertEquals(4, noRepo.findDeclared("HomeScreenLocators", "profileIcon").orElseThrow().candidates().size());
+        for (String field : List.of("profileIconHamburger", "open_Dev_Tools", "payment_Mocking",
+                "autoPayPaymentDropdown", "ap_CheckBox", "manual_pay_dropDown", "mp_CheckBox", "mock_Payment")) {
+            assertTrue(noRepo.findDeclared("DevLocators", field).isPresent(), field);
+        }
+        assertEquals(0, noRepo.stats().locators(), "built-in locators are not offered for reuse");
+    }
+
+    @Test
+    void locatorsAreReadAsTheirRealTextSoThePhoneAcceptsThem() throws Exception {
+        LocatorIndexService index = new LocatorIndexService(new FlowCaptureProperties());
+        for (String field : List.of("open_Dev_Tools", "payment_Mocking", "autoPayPaymentDropdown",
+                "manual_pay_dropDown", "mock_Payment", "profileIconHamburger")) {
+            for (var candidate : index.findDeclared("DevLocators", field).orElseThrow().candidates()) {
+                if (candidate.getValue().startsWith("new UiSelector")) continue;
+                javax.xml.xpath.XPathFactory.newInstance().newXPath().compile(candidate.getValue());
+            }
+        }
+        assertEquals("//android.widget.TextView[@text=\"Open Dev Tools\"]",
+                index.findDeclared("DevLocators", "open_Dev_Tools").orElseThrow().candidates().get(0).getValue());
+    }
 }

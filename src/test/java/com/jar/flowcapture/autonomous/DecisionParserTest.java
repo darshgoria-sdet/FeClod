@@ -266,7 +266,7 @@ class DecisionParserTest {
         assertTrue(unknown.contains("SCROLL_DOWN_UNTIL_VISIBLE"), unknown);
 
         // Real methods, but ones this tool cannot run alone or that would break the next turn.
-        for (String excluded : new String[]{"COMPLETE_PHONEPE_PAYMENT", "GO_TO_HOME", "OPEN_APP", "CLOSE_APP"}) {
+        for (String excluded : new String[]{"COMPLETE_PHONEPE_PAYMENT", "GO_TO_HOME", "OPEN_APP"}) {
             String feedback = reject("{\"action\":\"UTILITY\",\"method\":\"" + excluded + "\",\"reasoning\":\"x\"}");
             assertTrue(feedback.contains("is not a method you can call"), excluded + ": " + feedback);
         }

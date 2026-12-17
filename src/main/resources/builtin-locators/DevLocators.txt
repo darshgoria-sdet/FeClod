@@ -1,0 +1,38 @@
+// The fields the payment mock needs from Jar_Frontend_Automation's DevLocators, so a plan can run
+// on a laptop without that repo. When the repo is there, its own declarations are used instead.
+// Copied 2026-12-16. If the app's Dev Tools screens change, update both.
+package locaters.goldLocators;
+
+    @AndroidFindAll({
+            @AndroidBy(xpath = "(//android.widget.FrameLayout[@resource-id=\"com.aso_centric.jar.staging:id/nav_host_fragment\"])[2]/androidx.compose.ui.platform.ComposeView/android.view.View/android.view.View/android.view.View/android.view.View/android.view.View[4]/android.view.View[1]/android.view.View[1]/android.view.View/android.view.View"),
+            @AndroidBy(xpath = "//androidx.compose.ui.platform.ComposeView/android.view.View/android.view.View/android.view.View/android.view.View[4]/android.view.View[1]/android.view.View[1]"),
+            @AndroidBy(uiAutomator = "new UiSelector().className(\"android.view.View\").instance(14)")
+    })
+    private WebElement profileIconHamburger;
+
+    @AndroidFindBy(xpath = "//android.widget.TextView[@text=\"Open Dev Tools\"]")
+    private WebElement open_Dev_Tools;
+
+    @AndroidFindBy(xpath = "//android.widget.TextView[@text=\"Payment Mocking\"]")
+    private WebElement payment_Mocking;
+
+    @AndroidFindBy(xpath = "//android.widget.TextView[@text=\"Auto Payment Status\"]/following-sibling::android.widget.EditText[1]")
+    private WebElement autoPayPaymentDropdown;
+
+    @AndroidFindAll({
+            @AndroidBy(uiAutomator = "new UiSelector().className(\"android.widget.CheckBox\").instance(0)"),
+            @AndroidBy(xpath = "(//android.widget.CheckBox)[1]")
+    })
+    private WebElement ap_CheckBox;
+
+    @AndroidFindBy(xpath = "//android.widget.TextView[@text=\"Manual Payment Status\"]/following-sibling::android.widget.EditText")
+    private WebElement manual_pay_dropDown;
+
+    @AndroidFindAll({
+            @AndroidBy(uiAutomator = "new UiSelector().className(\"android.widget.CheckBox\").instance(1)"),
+            @AndroidBy(xpath = "(//android.widget.CheckBox)[2]")
+    })
+    private WebElement mp_CheckBox;
+
+    @AndroidFindBy(xpath = "//android.widget.TextView[@text=\"Mock Payment\"]")
+    private WebElement mock_Payment;

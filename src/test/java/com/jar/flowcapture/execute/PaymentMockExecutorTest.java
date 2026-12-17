@@ -58,6 +58,8 @@ class PaymentMockExecutorTest {
     private final Map<String, String> checked = new HashMap<>();
     private PaymentMockExecutor executor;
     private boolean devToolsMissing;
+    private boolean profileNeverOpens;
+    private boolean onlyTheRepoMenuMatches;
 
     @BeforeEach
     void setUp() throws IOException {
@@ -73,6 +75,10 @@ class PaymentMockExecutorTest {
         AppiumSessionService phone = new AppiumSessionService(properties) {
             @Override
             public synchronized By findFirstVisible(List<By> locators, int timeoutSeconds) {
+                if (locators.contains(PaymentMockExecutor.PROFILE_MENU)) {
+                    if (profileNeverOpens) return null;
+                    if (onlyTheRepoMenuMatches) return locators.get(1);
+                }
                 return locators.get(0);
             }
 
@@ -127,7 +133,7 @@ class PaymentMockExecutorTest {
         List<String> taps = taps();
         assertEquals(11, taps.size(), taps.toString());
         assertTrue(taps.get(0).contains("ProfileIcon"));
-        assertTrue(taps.get(1).contains("hamburger"));
+        assertTrue(taps.get(1).contains("Back Button"), "the menu is found beside Back, not by its position");
         assertTrue(taps.get(2).contains("Open Dev Tools"));
         assertTrue(taps.get(3).contains("Payment Mocking"));
         assertTrue(taps.get(4).contains("Auto Payment Status"));
@@ -138,9 +144,25 @@ class PaymentMockExecutorTest {
         assertEquals("By.xpath: //android.widget.TextView[@text='FAILED']", taps.get(8));
         assertTrue(taps.get(9).contains("mpCheckBox"));
         assertTrue(taps.get(10).contains("Mock Payment"));
+        assertTrue(taps.stream().noneMatch(t -> t.contains("\\")), "no Java escapes reach the phone: " + taps);
         assertTrue(log.get(log.size() - 2).contains("Mock Payment"), "Mock Payment is what applies it");
         assertTrue(log.get(log.size() - 1).startsWith("back to") && log.get(log.size() - 1).contains("ProfileIcon"),
                 "it ends on the home screen, where the case starts");
+    }
+
+    @Test
+    void theRepoMenuLocatorIsTheBackup() {
+        onlyTheRepoMenuMatches = true;
+        executor.apply("SUCCESS", "SUCCESS");
+        assertTrue(taps().get(1).contains("hamburger"), taps().toString());
+    }
+
+    @Test
+    void aProfileThatNeverOpensStopsItBeforeAnyPayment() {
+        profileNeverOpens = true;
+        var thrown = assertThrows(IllegalArgumentException.class, () -> executor.apply("SUCCESS", "SUCCESS"));
+        assertTrue(thrown.getMessage().contains("profile menu"), thrown.getMessage());
+        assertEquals(1, taps().size(), "nothing after the profile icon is touched");
     }
 
     @Test
@@ -173,7 +195,7 @@ class PaymentMockExecutorTest {
     }
 
     @Test
-    void withoutTheRepoItSaysSoInsteadOfGuessingLocators() {
+    void aLocatorNobodyDeclaresIsNamedInsteadOfGuessed() {
         LocatorIndexService empty = new LocatorIndexService(new FlowCaptureProperties()) {
             @Override
             public java.util.Optional<DeclaredLocator> findDeclared(String className, String fieldName) {
@@ -184,6 +206,6 @@ class PaymentMockExecutorTest {
 
         var thrown = assertThrows(IllegalArgumentException.class, () -> bare.apply("SUCCESS", "SUCCESS"));
 
-        assertTrue(thrown.getMessage().contains("target-repo-path"), thrown.getMessage());
+        assertTrue(thrown.getMessage().contains("built-in locators"), thrown.getMessage());
     }
 }

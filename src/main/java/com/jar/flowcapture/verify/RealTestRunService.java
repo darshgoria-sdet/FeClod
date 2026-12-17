@@ -89,6 +89,9 @@ public class RealTestRunService {
         if (state == State.RUNNING) {
             throw new IllegalStateException("A test run is already going — stop it or wait for it to finish");
         }
+        if (outputPathService.currentPath() == null || outputPathService.currentPath().isBlank()) {
+            throw new IllegalStateException("No FE repo is set. Choose its folder on the Setup page.");
+        }
         Path repoRoot = Path.of(outputPathService.currentPath());
         Path testFile = repoRoot.resolve("src/test/java/" + fullyQualifiedTestClass.replace('.', '/') + ".java");
         if (!Files.isRegularFile(testFile)) {

@@ -23,6 +23,7 @@ class TestPlanServiceTest {
     @TempDir
     Path dir;
 
+    private final com.jar.flowcapture.unleash.FakeUnleash unleash = new com.jar.flowcapture.unleash.FakeUnleash();
     private TestPlanStore store;
     private TestPlanService service;
     private final TestPlanDrafterTest.Scripted model = new TestPlanDrafterTest.Scripted();
@@ -49,6 +50,15 @@ class TestPlanServiceTest {
         public synchronized boolean isActive() {
             return active;
         }
+
+        /** Whether the server still knows the session; false stands for Appium having timed it out. */
+        boolean alive = true;
+
+        @Override
+        protected boolean responds() {
+            if (!alive) throw new IllegalStateException("A session is either terminated or not started");
+            return true;
+        }
     }
 
     private final FakePhone phone = new FakePhone();
@@ -59,7 +69,7 @@ class TestPlanServiceTest {
         Batch batch;
 
         FakeBatches() {
-            super(null, null, null, null);
+            super(null, null, null, null, null);
         }
 
         @Override
@@ -92,7 +102,8 @@ class TestPlanServiceTest {
             }
         };
         FigmaClient figma = new FigmaClient(figmaSettings, null);
-        service = new TestPlanService(store, new TestPlanDrafter(model), figma, batches, index, phone);
+        service = new TestPlanService(store, new TestPlanDrafter(model), figma, batches, index, phone,
+                new com.jar.flowcapture.unleash.FlagKeeper(unleash, dir.resolve("restore.json")));
     }
 
     private static TestPlan.PlanCase planCase(String id, String name, TestPlan.PlanCase.Kind kind) {
@@ -128,10 +139,10 @@ class TestPlanServiceTest {
 
     @Test
     void aFigmaLinkWithoutATokenIsRefusedBeforeAnythingIsSaved() {
-        var thrown = assertThrows(IllegalStateException.class, () -> service.create("t", "", prd(),
-                "https://www.figma.com/design/K/N?node-id=1-2"));
+        var thrown = assertThrows(IllegalStateException.class, () -> service.create("t", "", prd(), List.of(),
+                "https://www.figma.com/design/K/N?node-id=1-2", List.of()));
 
-        assertTrue(thrown.getMessage().contains("FIGMA_TOKEN"));
+        assertTrue(thrown.getMessage().contains("Setup page"));
         assertTrue(store.all().isEmpty());
     }
 
@@ -139,7 +150,7 @@ class TestPlanServiceTest {
     void withoutAModelNothingIsSaved() {
         model.available = false;
 
-        assertThrows(IllegalStateException.class, () -> service.create("t", "", prd(), ""));
+        assertThrows(IllegalStateException.class, () -> service.create("t", "", prd(), List.of(), "", List.of()));
         assertTrue(store.all().isEmpty());
     }
 
@@ -151,7 +162,7 @@ class TestPlanServiceTest {
         store.save(plan);
         model.replies.add("not json");
 
-        service.draftInBackground("p9", prd(), List.of());
+        service.draftInBackground("p9", prd(), List.of(), List.of(), List.of());
 
         TestPlan after = store.find("p9").orElseThrow();
         assertEquals(TestPlan.Status.FAILED, after.getStatus());
@@ -254,7 +265,7 @@ class TestPlanServiceTest {
     }
 
     @Test
-    void aRunWithACopyDifferenceIsASoftFail() {
+    void aRunWithACopyDifferenceStillPassesWithItsSoftFailuresNoted() {
         readyPlan();
         service.automate("p1", List.of(), TargetArea.GOLD, new AutonomousRunner.Settings());
         batches.batch = new BatchRunService.Batch(true, batches.batch.startedAt(), List.of(
@@ -265,7 +276,7 @@ class TestPlanServiceTest {
 
         TestPlan.PlanCase c1 = service.get("p1").getCases().get(0);
 
-        assertEquals(TestPlan.CaseStatus.SOFT_FAIL, c1.getStatus());
+        assertEquals(TestPlan.CaseStatus.PASS, c1.getStatus());
         assertEquals("automation", c1.getStatusSource());
         assertEquals(1, c1.getLastRun().getSoftFailures().size());
     }
@@ -295,6 +306,9 @@ class TestPlanServiceTest {
         run.setFinishedAt("2026-12-16T10:00:00Z");
         c.setLastRun(run);
         assertEquals(TestPlan.CaseStatus.BLOCKED, c.getStatus(), "a run that could not finish says nothing about the app");
+        run.setOutcome("CANCELLED");
+        assertEquals(TestPlan.CaseStatus.NOT_RUN, c.getStatus(), "stopped by hand is not run");
+        run.setOutcome("STUCK");
 
         TestPlan.QaResult qa = new TestPlan.QaResult();
         qa.setStatus(TestPlan.CaseStatus.PASS);
@@ -317,6 +331,113 @@ class TestPlanServiceTest {
         service.saveCase("p1", edited);
 
         assertEquals(TestPlan.CaseStatus.PASS, store.find("p1").orElseThrow().getCases().get(1).getStatus());
+    }
+
+    /** Found on the phone: a batch an hour after the last one ran against a session Appium had ended. */
+    @Test
+    void aSessionAppiumHasEndedIsReplacedBeforeAnythingRuns() {
+        readyPlan();
+        phone.active = true;
+        phone.alive = false;
+
+        service.automate("p1", List.of(), TargetArea.GOLD, new AutonomousRunner.Settings());
+
+        assertEquals(1, phone.connects, "a fresh session, not the dead one");
+        assertNotNull(batches.batch);
+    }
+
+    // --- changing many cases at once ---
+
+    /** The C1 and C3 renames: "Buy Gold" became "Save Instantly"; C2 repeated word for word. */
+    private static final String RENAME = """
+            {"changes":[
+              {"id":"C1","why":"Renamed the entry button","case":{"name":"BuyGoldSuccess","kind":"AUTOMATE",
+                "preconditions":["Unleash: Buy Gold revamp ON"],"paymentMock":{"autoPay":"SUCCESS","manualPay":"SUCCESS"},
+                "steps":[{"action":"Tap Save Instantly","expected":""},{"action":"Tap Buy Now","expected":"Payment successful"}]}},
+              {"id":"C2","why":"nothing really","case":{"name":"BannerSpacing","kind":"MANUAL",
+                "preconditions":["Unleash: Buy Gold revamp ON"],
+                "steps":[{"action":"Tap Buy Gold","expected":""},{"action":"Tap Buy Now","expected":"Payment successful"}]}},
+              {"id":"C3","why":"Renamed the entry button","case":{"name":"PriceNotchDoesNothing","kind":"AUTOMATE",
+                "preconditions":["Unleash: Buy Gold revamp ON"],
+                "steps":[{"action":"Tap Save Instantly","expected":""},{"action":"Tap Buy Now","expected":"Payment successful"}]}},
+              {"id":"C99","why":"a case that does not exist","case":{"name":"Ghost","kind":"AUTOMATE","steps":[{"action":"x"}]}}
+            ]}""";
+
+    private TestPlan waitForRevision() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            TestPlan plan = store.find("p1").orElseThrow();
+            if (plan.getRevision() != null && plan.getRevision().getState() != TestPlan.Revision.State.WORKING) return plan;
+            Thread.sleep(10);
+        }
+        throw new AssertionError("the revision never finished");
+    }
+
+    @Test
+    void anInstructionProposesEditsAndChangesNothingYet() throws Exception {
+        readyPlan();
+        model.replies.add(RENAME);
+
+        service.revise("p1", "The Buy Gold button is now called Save Instantly", List.of());
+        TestPlan plan = waitForRevision();
+
+        assertEquals(TestPlan.Revision.State.READY, plan.getRevision().getState());
+        assertEquals(List.of("C1", "C3"), plan.getRevision().getChanges().stream().map(TestPlan.CaseChange::getCaseId).toList(),
+                "C2 did not differ and C99 does not exist");
+        assertEquals("Tap Buy Gold", plan.getCases().get(0).getSteps().get(0), "nothing applied on its own");
+        assertTrue(model.messages.get(0).toString().contains("now called Save Instantly")
+                || model.systems.get(0).contains("instruction"), "the instruction reaches the model");
+    }
+
+    @Test
+    void applyingChangesOnlyTheChosenCasesAndKeepsTheirResults() throws Exception {
+        readyPlan();
+        service.setResult("p1", "C1", TestPlan.CaseStatus.PASS, null);
+        model.replies.add(RENAME);
+        service.revise("p1", "The Buy Gold button is now called Save Instantly", List.of());
+        waitForRevision();
+
+        service.applyRevision("p1", List.of("C1"));
+
+        TestPlan plan = store.find("p1").orElseThrow();
+        assertEquals(List.of("Tap Save Instantly", "Tap Buy Now"), plan.getCases().get(0).getSteps());
+        assertEquals("C1", plan.getCases().get(0).getId());
+        assertEquals(TestPlan.CaseStatus.PASS, plan.getCases().get(0).getStatus(), "its result is kept");
+        assertEquals("SUCCESS", plan.getCases().get(0).getPaymentMock().getAutoPay());
+        assertEquals("Tap Buy Gold", plan.getCases().get(2).getSteps().get(0), "C3 was not chosen");
+        assertEquals(List.of("C3"), plan.getRevision().getChanges().stream().map(TestPlan.CaseChange::getCaseId).toList());
+
+        service.discardRevision("p1");
+        assertNull(store.find("p1").orElseThrow().getRevision());
+    }
+
+    @Test
+    void onlyTheNamedCasesAreSentToTheModel() throws Exception {
+        readyPlan();
+        service.revise("p1", "make it manual", List.of("C2"));
+        waitForRevision();
+
+        String sent = model.messages.get(0).toString();
+        assertTrue(sent.contains("BannerSpacing"), sent);
+        assertFalse(sent.contains("PriceNotchDoesNothing"), "only C2 was asked about");
+    }
+
+    @Test
+    void aBlankInstructionIsRefused() {
+        readyPlan();
+        assertThrows(IllegalArgumentException.class, () -> service.revise("p1", "  ", List.of()));
+    }
+
+    @Test
+    void aFailedRevisionSaysWhyAndChangesNothing() throws Exception {
+        readyPlan();
+        model.replies.add("not json");
+
+        service.revise("p1", "rename it", List.of());
+        TestPlan plan = waitForRevision();
+
+        assertEquals(TestPlan.Revision.State.FAILED, plan.getRevision().getState());
+        assertTrue(plan.getRevision().getMessage().contains("JSON"), plan.getRevision().getMessage());
+        assertThrows(IllegalStateException.class, () -> service.applyRevision("p1", List.of()));
     }
 
     @Test
@@ -353,5 +474,103 @@ class TestPlanServiceTest {
 
         assertTrue(thrown.getMessage().contains("Could not connect to the phone"), thrown.getMessage());
         assertNull(batches.started, "no batch started");
+    }
+
+    @Test
+    void casesWithTheSameFlagsRunTogetherAndFlagsSurviveTheDisk() {
+        var on = new com.jar.flowcapture.unleash.FlagSetting("locker-cta", true, "TEST", "{\"amount\":500}");
+        TestPlan plan = new TestPlan();
+        plan.getExperiments().add(experiment("amount"));
+        plan.setId("flags");
+        plan.setStatus(TestPlan.Status.READY);
+        for (String id : List.of("C1", "C2", "C3", "C4")) {
+            plan.getCases().add(planCase(id, "Case" + id, TestPlan.PlanCase.Kind.AUTOMATE));
+        }
+        store.save(plan);
+        service.setFlags("flags", List.of("C1", "C3"), List.of(on));
+
+        assertEquals(List.of("C1", "C3", "C2", "C4"),
+                service.automate("flags", List.of(), TargetArea.GOLD, new AutonomousRunner.Settings()));
+        assertEquals(List.of(on), batches.started.get(1).flags());
+        assertThrows(IllegalArgumentException.class, () -> service.setFlags("flags", List.of("C2"), List.of(on, on)));
+    }
+
+    private static TestPlan.Experiment experiment(String... changeable) {
+        TestPlan.Experiment e = new TestPlan.Experiment();
+        e.setName("locker-cta");
+        e.setPurpose("amount on the Locker button");
+        e.setChangeable(new ArrayList<>(List.of(changeable)));
+        return e;
+    }
+
+    private TestPlan planWithExperiment(String... changeable) {
+        TestPlan plan = new TestPlan();
+        plan.setId("exp");
+        plan.setStatus(TestPlan.Status.READY);
+        for (String id : List.of("C1", "C2")) plan.getCases().add(planCase(id, "Case" + id, TestPlan.PlanCase.Kind.AUTOMATE));
+        plan.getCases().get(0).setPreconditions(new ArrayList<>(List.of("Unleash: value CTA ON", "user has a gold balance")));
+        store.save(plan);
+        return service.setExperiments("exp", List.of(experiment(changeable)));
+    }
+
+    private static com.jar.flowcapture.unleash.FlagSetting flag(String name, String payload) {
+        return new com.jar.flowcapture.unleash.FlagSetting(name, true, "TEST", payload);
+    }
+
+    @Test
+    void onlyListedExperimentsAndOnlyTheirTickedFieldsCanBeSet() {
+        planWithExperiment();
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.setFlags("exp", List.of("C1"),
+                List.of(flag("other-flag", null)))).getMessage().contains("Experiments"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.setFlags("exp", List.of("C1"),
+                List.of(flag("locker-cta", "{\"amount\":500}")))).getMessage().contains("not ticked"));
+        service.setFlags("exp", List.of("C1"), List.of(flag("locker-cta", null)));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> service.setExperiments("exp", List.of()))
+                .getMessage().contains("C1 uses locker-cta"));
+        assertEquals(List.of(), unleash.writes, "looking things up changes nothing");
+    }
+
+    @Test
+    void suggestedFlagsWaitForApprovalAndTakeOverTheirPreconditions() throws Exception {
+        planWithExperiment("amount");
+        model.replies.add("""
+                {"cases":[
+                  {"id":"C1","why":"needs ₹500","flags":[{"name":"locker-cta","enabled":true,"variant":"TEST","set":{"amount":500},"homeFeedShows":"Save ₹500"}],
+                   "handledPreconditions":["Unleash: value CTA ON"]},
+                  {"id":"C2","why":"bad","flags":[{"name":"locker-cta","enabled":true,"variant":"TEST","set":{"colour":"red"}}]}]}""");
+        service.suggestFlags("exp");
+        TestPlan plan = service.get("exp");
+        for (int i = 0; i < 200 && plan.getRevision().getState() == TestPlan.Revision.State.WORKING; i++) {
+            Thread.sleep(10);
+            plan = service.get("exp");
+        }
+        assertEquals(TestPlan.Revision.State.READY, plan.getRevision().getState(), plan.getRevision().getMessage());
+        assertEquals(List.of(), plan.getCases().get(0).getFlags(), "nothing is set until it is applied");
+        assertTrue(plan.getRevision().getMessage().contains("C2"), plan.getRevision().getMessage());
+
+        service.applyRevision("exp", List.of("C1"));
+        TestPlan.PlanCase c = service.get("exp").getCases().get(0);
+        assertEquals("Save ₹500", c.getFlags().get(0).sign());
+        assertTrue(new org.json.JSONObject(c.getFlags().get(0).payload()).similar(new org.json.JSONObject("{\"amount\":500}")));
+        assertEquals(List.of("user has a gold balance"), c.getPreconditions());
+    }
+
+    @Test
+    void whenFigmaRefusesTheScreenshotsCarryThePlan() {
+        TestPlan plan = new TestPlan();
+        plan.setId("shots");
+        plan.setStatus(TestPlan.Status.DRAFTING);
+        store.save(plan);
+        model.replies.add("{\"screens\":[{\"screenshot\":1,\"name\":\"Pause page\",\"texts\":[\"Pause savings\"]}]}");
+        model.replies.add("{\"title\":\"Pause\",\"requirements\":[{\"text\":\"Pause shows a page\"}]}");
+
+        service.draftInBackground("shots", prd(), List.of(), FigmaLink.parseAll("https://www.figma.com/design/K/N?node-id=1-2"),
+                List.of(new ScreenshotReader.Screenshot("a.png", "/9j/", List.of())));
+
+        TestPlan after = store.find("shots").orElseThrow();
+        assertEquals(TestPlan.Status.READY, after.getStatus(), after.getStatusMessage());
+        assertEquals(List.of("Pause page"), after.getFigmaScreens());
+        assertTrue(after.getNotes().get(0).contains("only the screenshots were used"), after.getNotes().toString());
+        assertTrue(model.systems.get(2).contains("Pause savings"), "cases can quote the copy");
     }
 }

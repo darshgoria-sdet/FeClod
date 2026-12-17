@@ -83,6 +83,7 @@ public class FileWriterService {
      * "brand new file" for something that is about to be overwritten.
      */
     public Path targetFileFor(String relativeDir, String className) {
+        validateTargetRepoPathOrThrow();
         return Path.of(properties.getTargetRepoPath()).resolve(relativeDir).resolve(className + ".java");
     }
 
@@ -98,12 +99,16 @@ public class FileWriterService {
         return targetFileFor("src/test/java/" + packageRelativePath, className);
     }
 
-    /** Fails fast at boot rather than letting a QA engineer lose an entire recording session to a bad path at finish() time. */
+    /** Generated code needs the FE repo; a blank path must never resolve to the studio's own folder. */
     public void validateTargetRepoPathOrThrow() {
+        if (properties.getTargetRepoPath() == null || properties.getTargetRepoPath().isBlank()) {
+            throw new IllegalStateException("No FE repo is set, so generated code has nowhere to go. "
+                    + "Choose its folder on the Setup page.");
+        }
         Path repoRoot = Path.of(properties.getTargetRepoPath());
         if (!Files.isDirectory(repoRoot)) {
             throw new IllegalStateException(
-                    "flow-capture.target-repo-path does not exist or is not a directory: " + repoRoot);
+                    "The FE repo folder does not exist or is not a directory: " + repoRoot + ".");
         }
     }
 

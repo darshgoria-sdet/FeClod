@@ -25,11 +25,32 @@ import static org.junit.jupiter.api.Assertions.*;
 class BatchRunServiceTest {
 
     private static class CountingDevice extends AppiumSessionService {
+        /** Set to stand for a phone that has gone away entirely. */
+        volatile String gone;
+
+        @Override
+        public synchronized void ensureAlive() {
+            if (gone != null) throw new IllegalStateException("Could not connect to the phone: " + gone);
+        }
+
         int restarts;
         volatile boolean failRestart;
         /** How many reads the screen keeps changing for after a restart. */
         volatile int unsettledReads;
         volatile int pageReads;
+
+        int refreshes;
+        /** Pulls to refresh before the feed shows the flag's words. */
+        volatile int reflectsAfter = Integer.MAX_VALUE;
+
+        @Override
+        public synchronized void scrollUp() {
+            refreshes++;
+        }
+
+        @Override
+        public synchronized void scrollDown() {
+        }
 
         CountingDevice() {
             super(new FlowCaptureProperties());
@@ -39,7 +60,8 @@ class BatchRunServiceTest {
         public synchronized String capturePageSource() {
             pageReads++;
             // Each read differs while the app is still starting, then they repeat.
-            return unsettledReads-- > 0 ? "<still-starting " + pageReads + "/>" : "<settled/>";
+            return unsettledReads-- > 0 ? "<still-starting " + pageReads + "/>"
+                    : refreshes >= reflectsAfter ? "<settled text=\"Save &#8377;200\"/>" : "<settled/>";
         }
 
         /** True while the app shows its home screen. */
@@ -150,10 +172,40 @@ class BatchRunServiceTest {
     {
         repo.hasProfileIcon = true;
     }
+    private final com.jar.flowcapture.unleash.FakeUnleash unleash = new com.jar.flowcapture.unleash.FakeUnleash();
+    private final com.jar.flowcapture.unleash.FlagKeeper flags = quickKeeper();
     private final BatchRunService service = newService();
+
+    private com.jar.flowcapture.unleash.FlagKeeper quickKeeper() {
+        try {
+            return new com.jar.flowcapture.unleash.FlagKeeper(unleash,
+                    java.nio.file.Files.createTempDirectory("flags").resolve("restore.json")) {
+                @Override
+                public void settle(java.util.function.BooleanSupplier stopped) {
+                }
+            };
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    private static RunnerTestCase withFlag(String name, String variant) {
+        return new RunnerTestCase(name, List.of(), List.of("do the thing"), List.of(), null,
+                List.of(new com.jar.flowcapture.unleash.FlagSetting("locker-cta", true, variant, null)));
+    }
 
     {
         runner.device = device;
+    }
+
+    private BatchRunService newServiceSettlingFor(long settleMs) {
+        HomeScreen home = new HomeScreen(device, repo,
+                new com.jar.flowcapture.catalog.MethodCatalogService(), new FlowCaptureProperties());
+        home.settleTimeoutMs = settleMs;
+        home.settlePollMs = 5;
+        home.refreshWaitMs = 1;
+        home.signTimeoutMs = 150;
+        return new BatchRunService(runner, flows, library, home, flags);
     }
 
     private BatchRunService newService() {
@@ -162,11 +214,17 @@ class BatchRunServiceTest {
         // Real timings would make this class take a minute; the behaviour is the same.
         home.settleTimeoutMs = 400;
         home.settlePollMs = 5;
-        return new BatchRunService(runner, flows, library, home);
+        home.refreshWaitMs = 1;
+        home.signTimeoutMs = 150;
+        return new BatchRunService(runner, flows, library, home, flags);
     }
 
     private static RunnerTestCase one(String name) {
         return new RunnerTestCase(name, List.of("do the thing"));
+    }
+
+    private void getStuckOnEvery(String... names) {
+        for (String name : names) runner.outcomes.put(name, AutonomousRunner.Outcome.STUCK);
     }
 
     private final List<RunnerTestCase> three = List.of(one("A"), one("B"), one("C"));
@@ -216,7 +274,30 @@ class BatchRunServiceTest {
     }
 
     @Test
-    void theAppIsRestartedBetweenCasesButNotBeforeTheFirst() throws Exception {
+    void aCaseThatEndedOnTheHomeFeedNeedsNoRestartBeforeTheNext() throws Exception {
+        runner.outcomes.put("B", AutonomousRunner.Outcome.FAILED);
+        service.start(three, TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertEquals(List.of("A", "B", "C"), runner.ran);
+        assertEquals(0, device.restarts);
+    }
+
+    @Test
+    void onceTheModelRefusesTheKeyNoFurtherCaseIsTried() throws Exception {
+        // 17 Dec: the budget ran out at case 31 and 20 more were run, each with a restart.
+        runner.outcomes.put("B", AutonomousRunner.Outcome.MODEL_REFUSED);
+        service.start(three, TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of("A", "B"), runner.ran);
+        assertEquals("skipped", batch.cases().get(2).state());
+        assertTrue(batch.cases().get(2).note().startsWith("Not run: "), batch.cases().get(2).note());
+    }
+
+    @Test
+    void theAppIsRestartedAfterACaseThatEndedAnywhereElseButNotBeforeTheFirst() throws Exception {
+        getStuckOnEvery("A", "B");
         service.start(three, TargetArea.GOLD, new AutonomousRunner.Settings());
         waitForFinish();
 
@@ -227,6 +308,7 @@ class BatchRunServiceTest {
 
     @Test
     void theNextCaseWaitsForTheRestartedAppToStopChanging() throws Exception {
+        getStuckOnEvery("A");
         // Found by running a batch for real: a freshly opened app spends seconds on a splash
         // and a session-restore spinner, and every case after the first reported STUCK on a
         // loading screen that was about to become the home screen.
@@ -279,6 +361,26 @@ class BatchRunServiceTest {
     }
 
     @Test
+    void stopCutsAHomeRecoveryShortInsteadOfSittingItOut() throws Exception {
+        // The app never settles and never reaches home: a full recovery is two long settles.
+        device.onHome = false;
+        device.restartsAwayFromHome = 10;
+        device.unsettledReads = Integer.MAX_VALUE;
+        BatchRunService slow = newServiceSettlingFor(5_000);
+
+        slow.start(List.of(one("A")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        Thread.sleep(100);
+        long stoppedAt = System.currentTimeMillis();
+        slow.stop();
+        for (int i = 0; i < 200 && !(slow.batch() != null && slow.batch().finished()); i++) Thread.sleep(20);
+
+        assertTrue(slow.batch().finished(), "it stopped");
+        assertTrue(System.currentTimeMillis() - stoppedAt < 2_000, "without waiting out the settle");
+        assertEquals(List.of(), runner.ran);
+        assertEquals("skipped", slow.batch().cases().get(0).state());
+    }
+
+    @Test
     void progressIsVisibleWhileTheBatchIsStillGoing() throws Exception {
         runner.holdCase = "B";
         runner.holdAt = new CountDownLatch(1);
@@ -322,6 +424,7 @@ class BatchRunServiceTest {
 
     @Test
     void aCaseThatCannotBeBroughtHomeIsSkippedSayingWhyAndTheNextIsStillTried() throws Exception {
+        getStuckOnEvery("A");
         repo.hasProfileIcon = true;
         // B's restart, back presses and second restart all miss home; C's restart finds it.
         device.restartsAwayFromHome = 2;
@@ -386,5 +489,79 @@ class BatchRunServiceTest {
 
         assertTrue(device.onHome, "the batch ends on the home feed");
         assertEquals(1, device.restarts);
+    }
+
+    @Test
+    void flagsAreSetBeforeTheCaseTheAppIsRestartedAndTheyGoBackAtTheEnd() throws Exception {
+        String before = unleash.environment.toString();
+        service.start(List.of(withFlag("A", "TEST"), withFlag("B", "TEST")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertEquals(List.of("A", "B"), runner.ran);
+        assertEquals(1, device.restarts, "the app reads its flags when it starts; B needs the same ones");
+        assertEquals("", unleash.rule().optString("title", ""));
+        unleash.rule().put("title", org.json.JSONObject.NULL);
+        assertTrue(new org.json.JSONObject(unleash.environment.toString()).similar(new org.json.JSONObject(before)));
+        assertEquals(4, unleash.writes.size(), "set once for both cases, put back once: " + unleash.writes);
+    }
+
+    @Test
+    void aCaseWhoseFlagsCannotBeSetIsSkippedAndTheNextOneRuns() throws Exception {
+        service.start(List.of(withFlag("A", "NOPE"), one("B")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of("B"), runner.ran);
+        assertTrue(batch.cases().get(0).note().contains("no variant NOPE"), batch.cases().get(0).note());
+    }
+
+    @Test
+    void stoppingStillPutsTheFlagsBack() throws Exception {
+        runner.holdAt = new CountDownLatch(1);
+        runner.holdCase = "A";
+        service.start(List.of(withFlag("A", "TEST"), withFlag("B", "TEST")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        for (int i = 0; i < 100 && runner.ran.isEmpty(); i++) Thread.sleep(20);
+        service.stop();
+        runner.holdAt.countDown();
+        waitForFinish();
+        for (int i = 0; i < 100 && !flags.heldNames().isEmpty(); i++) Thread.sleep(20);
+
+        assertEquals(List.of("A"), runner.ran);
+        assertEquals(List.of(), flags.heldNames());
+        assertFalse(unleash.environment.getBoolean("enabled"));
+    }
+
+    private static RunnerTestCase withSign(String name) {
+        return new RunnerTestCase(name, List.of(), List.of("do the thing"), List.of(), null,
+                List.of(new com.jar.flowcapture.unleash.FlagSetting("locker-cta", true, "TEST", null, "Save ₹200")));
+    }
+
+    @Test
+    void aFlagChangeRefreshesTheFeedTwiceOnceForCasesThatShareIt() throws Exception {
+        service.start(List.of(withFlag("A", "TEST"), withFlag("B", "TEST")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertEquals(2, device.refreshes);
+        assertEquals(List.of("A", "B"), runner.ran);
+    }
+
+    @Test
+    void theCaseWaitsUntilTheFeedShowsTheChange() throws Exception {
+        device.reflectsAfter = 4;
+        service.start(List.of(withSign("A")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        waitForFinish();
+
+        assertEquals(List.of("A"), runner.ran);
+        assertTrue(device.refreshes >= 4, "refreshed " + device.refreshes + " times");
+    }
+
+    @Test
+    void aChangeThatNeverShowsSkipsEveryCaseThatNeedsItAndSaysSo() throws Exception {
+        service.start(List.of(withSign("A"), withSign("B"), one("C")), TargetArea.GOLD, new AutonomousRunner.Settings());
+        var batch = waitForFinish();
+
+        assertEquals(List.of("C"), runner.ran);
+        assertTrue(batch.cases().get(0).note().contains("Save ₹200"), batch.cases().get(0).note());
+        assertEquals(batch.cases().get(0).note(), batch.cases().get(1).note());
+        assertEquals(List.of(), flags.heldNames());
     }
 }

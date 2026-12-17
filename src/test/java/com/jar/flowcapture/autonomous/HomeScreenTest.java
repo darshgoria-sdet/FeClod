@@ -27,6 +27,15 @@ class HomeScreenTest {
 
     /** A phone that is either on the home screen or not, and says which when looked at. */
     static class HomeDevice extends AppiumSessionService {
+        /** Set to stand for a phone that has gone away entirely. */
+        volatile String gone;
+        boolean leavesOnRestart;
+
+        @Override
+        public synchronized void ensureAlive() {
+            if (gone != null) throw new IllegalStateException("Could not connect to the phone: " + gone);
+        }
+
         boolean onHome;
         /** Where each restart lands, in order; once used up, restarts land on home. */
         final Deque<Boolean> restartLandsHome = new ArrayDeque<>();
@@ -59,6 +68,7 @@ class HomeScreenTest {
             // Closing is a native command: from the WebView context it would go to chromedriver.
             if (web) throw new IllegalStateException("terminateApp is not a chromedriver command");
             calls.add("close");
+            if (leavesOnRestart) gone = "unplugged";
             restarts++;
         }
 
@@ -242,5 +252,31 @@ class HomeScreenTest {
 
         assertEquals(HomeScreen.Status.AT_HOME, arrival.status());
         assertEquals(List.of("native", "close"), device.calls);
+    }
+
+    @Test
+    void noPhoneIsSaidAsNoPhoneNotAsAMissingHomeScreen() {
+        index.hasProfileIcon = true;
+        device.gone = "no device attached";
+
+        var restart = home().returnTo();
+        var look = home().check();
+
+        assertEquals(HomeScreen.Status.NOT_REACHED, restart.status());
+        assertTrue(restart.note().contains("lost the connection to the phone"), restart.note());
+        assertEquals(0, device.restarts, "nothing to restart");
+        assertTrue(look.note().contains("lost the connection to the phone"), look.note());
+    }
+
+    @Test
+    void aPhoneLostOnTheWayBackIsNotReportedAsAMissingHomeScreen() {
+        index.hasProfileIcon = true;
+        device.leavesOnRestart = true;
+        device.restartLandsHome.addAll(List.of(false, false));
+
+        var arrival = home().returnTo();
+
+        assertEquals(HomeScreen.Status.NOT_REACHED, arrival.status());
+        assertTrue(arrival.note().contains("lost the connection to the phone"), arrival.note());
     }
 }

@@ -54,6 +54,18 @@ public class BifrostClient {
 
     public enum Role { USER, ASSISTANT }
 
+    /** The gateway will not serve this key at all, so asking again is pointless until someone acts. */
+    public static class RefusedException extends IllegalStateException {
+        public RefusedException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** Shorter than this, the gateway's model would not cache it anyway. */
+    private static final int WORTH_CACHING_CHARS = 4_000;
+    /** Set once the gateway turns down a request over the cache marking. */
+    private volatile boolean cachingRefused;
+
     /**
      * One turn of a conversation.
      *
@@ -99,14 +111,36 @@ public class BifrostClient {
         }
     }
 
+    /** How every JPEG starts once in base64. */
+    private static final String JPEG_START = "/9j/";
+
     /** A captioned picture inside a message. */
     public record Attachment(String caption, String imageBase64) {}
 
     private final FlowCaptureProperties properties;
     private final RestTemplate restTemplate = new RestTemplate();
 
+    private final SpendLog spend;
+
     public BifrostClient(FlowCaptureProperties properties) {
+        this(properties, new SpendLog(null));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public BifrostClient(FlowCaptureProperties properties, SpendLog spend) {
         this.properties = properties;
+        this.spend = spend;
+    }
+
+    /** What the calls of the current thread have cost so far, in dollars. */
+    public double spentByThisThread() {
+        return spend.byThisThread();
+    }
+
+    /** The cheap model for simple questions, or null when none is set or it is the usual one. */
+    public String quickModel() {
+        String quick = properties.getBifrost().getQuickModel();
+        return quick == null || quick.isBlank() || quick.equals(properties.getBifrost().getModel()) ? null : quick;
     }
 
     public boolean isEnabled() {
@@ -149,13 +183,18 @@ public class BifrostClient {
      *               setting that is honoured; "thinking": disabled is ignored.
      */
     public String ask(String systemContext, List<Message> conversation, int maxTokens, String effort) {
+        return ask(systemContext, conversation, maxTokens, effort, null);
+    }
+
+    /** @param model null for the configured one */
+    public String ask(String systemContext, List<Message> conversation, int maxTokens, String effort, String model) {
         if (!isEnabled()) {
-            throw new IllegalStateException("Bifrost is disabled — set flow-capture.bifrost.enabled=true "
-                    + "and provide an API key to use AI-assisted steps");
+            throw new IllegalStateException("No Bifrost API key is set. Add yours on the Setup page.");
         }
 
         var bifrost = properties.getBifrost();
         JSONObject body = buildRequestBody(systemContext, conversation, maxTokens, effort);
+        if (model != null) body.put("model", model);
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
@@ -178,7 +217,23 @@ public class BifrostClient {
                         r.getBody().write(body.toString().getBytes(StandardCharsets.UTF_8));
                     },
                     r -> readStream(new BufferedReader(new InputStreamReader(r.getBody(), StandardCharsets.UTF_8))));
+            logUsage(body.getString("model"), reply.optJSONObject("usage"));
+            spend.add(body.getString("model"), reply.optJSONObject("usage"));
             return firstTextBlock(reply);
+        } catch (org.springframework.web.client.HttpClientErrorException.Unauthorized e) {
+            throw new RefusedException("Bifrost does not accept this API key. Check it on the Setup page.", e);
+        } catch (org.springframework.web.client.HttpClientErrorException e) {
+            if (e.getStatusCode().value() == 402 || e.getResponseBodyAsString().contains("Budget exceeded")) {
+                log.warn("Bifrost refused: the key's budget is used up");
+                throw new RefusedException("The AI budget of your Bifrost key is used up"
+                        + spent(e.getResponseBodyAsString()) + ". Ask whoever manages Bifrost to raise or reset it.", e);
+            }
+            if (e.getStatusCode().value() == 400 && !cachingRefused && e.getResponseBodyAsString().contains("cache_control")) {
+                cachingRefused = true;
+                return ask(systemContext, conversation, maxTokens, effort, model);
+            }
+            log.warn("Bifrost call failed: {}", e.getMessage());
+            throw new IllegalStateException("Bifrost request failed", e);
         } catch (Exception e) {
             log.warn("Bifrost call failed: {}", e.getMessage());
             throw new IllegalStateException("Bifrost request failed", e);
@@ -219,7 +274,13 @@ public class BifrostClient {
         }
         body.put("messages", messages);
         if (systemContext != null && !systemContext.isBlank()) {
-            body.put("system", systemContext);
+            if (cachingRefused || systemContext.length() < WORTH_CACHING_CHARS) {
+                body.put("system", systemContext);
+            } else {
+                // The same on every turn of a run, so it is paid for in full only once.
+                body.put("system", new JSONArray().put(new JSONObject().put("type", "text").put("text", systemContext)
+                        .put("cache_control", new JSONObject().put("type", "ephemeral"))));
+            }
         }
         return body;
     }
@@ -246,12 +307,13 @@ public class BifrostClient {
     }
 
     private JSONObject imageBlock(String base64) {
+        String data = stripDataUriPrefix(base64);
         return new JSONObject()
                 .put("type", "image")
                 .put("source", new JSONObject()
                         .put("type", "base64")
-                        .put("media_type", "image/png")
-                        .put("data", stripDataUriPrefix(base64)));
+                        .put("media_type", data.startsWith(JPEG_START) ? "image/jpeg" : "image/png")
+                        .put("data", data));
     }
 
     /**
@@ -261,6 +323,16 @@ public class BifrostClient {
     private String stripDataUriPrefix(String base64) {
         int comma = base64.indexOf(',');
         return base64.startsWith("data:") && comma > 0 ? base64.substring(comma + 1) : base64;
+    }
+
+    private static final java.util.regex.Pattern SPENT =
+            java.util.regex.Pattern.compile("([\\d.]+) >= ([\\d.]+) dollars");
+
+    /** " ($10.01 of $10.00)", when the gateway says. */
+    private static String spent(String body) {
+        var m = SPENT.matcher(body);
+        return m.find() ? String.format(java.util.Locale.ROOT, " ($%.2f of $%.2f)",
+                Double.parseDouble(m.group(1)), Double.parseDouble(m.group(2))) : "";
     }
 
     private int clampTokens(int requested) {
@@ -279,6 +351,7 @@ public class BifrostClient {
         java.util.TreeMap<Integer, JSONObject> blocks = new java.util.TreeMap<>();
         java.util.Map<Integer, StringBuilder> texts = new java.util.HashMap<>();
         String stopReason = null;
+        JSONObject usage = new JSONObject();
         StringBuilder plain = null;
         String line;
         while ((line = in.readLine()) != null) {
@@ -315,12 +388,17 @@ public class BifrostClient {
                         blocks.putIfAbsent(event.optInt("index"), new JSONObject().put("type", "text"));
                     }
                 }
+                case "message_start" -> {
+                    JSONObject message = event.optJSONObject("message");
+                    if (message != null) addUsage(usage, message.optJSONObject("usage"));
+                }
                 case "message_delta" -> {
+                    addUsage(usage, event.optJSONObject("usage"));
                     JSONObject delta = event.optJSONObject("delta");
                     if (delta != null && !delta.isNull("stop_reason")) stopReason = delta.optString("stop_reason");
                 }
                 default -> {
-                    // message_start, content_block_stop, message_stop, ping: nothing to keep
+                    // content_block_stop, message_stop, ping: nothing to keep
                 }
             }
         }
@@ -338,7 +416,20 @@ public class BifrostClient {
         });
         JSONObject reply = new JSONObject().put("content", content);
         if (stopReason != null) reply.put("stop_reason", stopReason);
+        if (!usage.isEmpty()) reply.put("usage", usage);
         return reply;
+    }
+
+    private static void addUsage(JSONObject total, JSONObject part) {
+        if (part == null) return;
+        // Each event repeats the running count, so the latest one stands.
+        for (String key : part.keySet()) if (part.opt(key) instanceof Number n) total.put(key, n);
+    }
+
+    private static void logUsage(String model, JSONObject usage) {
+        if (usage == null) return;
+        log.info("Tokens: {} in, {} from cache, {} out ({})", usage.optInt("input_tokens") + usage.optInt("cache_creation_input_tokens"),
+                usage.optInt("cache_read_input_tokens"), usage.optInt("output_tokens"), model);
     }
 
     /**

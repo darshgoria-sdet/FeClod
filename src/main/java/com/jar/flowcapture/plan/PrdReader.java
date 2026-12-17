@@ -41,12 +41,12 @@ public class PrdReader {
 
     public PrdDocument readPdf(String name, byte[] pdf) {
         if (pdf == null || pdf.length == 0) {
-            throw new IllegalArgumentException("The PRD file is empty");
+            throw new IllegalArgumentException(name + " is empty");
         }
         try (PDDocument document = Loader.loadPDF(pdf)) {
             int pageCount = document.getNumberOfPages();
             if (pageCount > MAX_PAGES) {
-                throw new IllegalArgumentException("The PRD has " + pageCount + " pages; the limit is " + MAX_PAGES
+                throw new IllegalArgumentException(name + " has " + pageCount + " pages; the limit is " + MAX_PAGES
                         + ". Export only the feature's section.");
             }
             PDFTextStripper stripper = new PDFTextStripper();
@@ -69,17 +69,17 @@ public class PrdReader {
                 pages.add(new PrdDocument.Page(i + 1, text, image));
             }
             PrdDocument read = new PrdDocument(name, pages);
-            log.info("Read PRD {}: {} pages, {} as images", name, pageCount, read.imageCount());
+            log.info("Read {}: {} pages, {} as images", name, pageCount, read.imageCount());
             return read;
         } catch (IOException e) {
-            throw new IllegalArgumentException("That file could not be read as a PDF: " + e.getMessage(), e);
+            throw new IllegalArgumentException(name + " could not be read as a PDF: " + e.getMessage(), e);
         }
     }
 
     /** Pasted text: one page, no pictures. */
     public PrdDocument readText(String name, String text) {
         if (text == null || text.isBlank()) {
-            throw new IllegalArgumentException("The PRD text is empty");
+            throw new IllegalArgumentException(name + " is empty");
         }
         return new PrdDocument(name, List.of(new PrdDocument.Page(1, clean(text), null)));
     }

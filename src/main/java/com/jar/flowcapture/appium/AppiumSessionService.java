@@ -105,6 +105,60 @@ public class AppiumSessionService {
     }
 
     /**
+     * Makes sure there is a live session, starting a new one when Appium has ended the old.
+     *
+     * Appium ends a session left idle past its command timeout, and the driver object here does
+     * not notice: isActive() stays true and every command after fails with "A session is either
+     * terminated or not started". A batch started an hour after the last one ran every home-screen
+     * check against that dead session and reported the home screen missing, when the phone was
+     * sitting on it. So each case asks the server, and reconnects if the answer is no.
+     *
+     * @throws IllegalStateException when no session can be started — the phone or Appium is gone
+     */
+    public synchronized void ensureAlive() {
+        if (isActive()) {
+            try {
+                if (responds()) return;
+            } catch (RuntimeException e) {
+                log.warn("The Appium session is gone ({}), so connecting again", firstLine(e.getMessage()));
+            }
+            try {
+                if (driver != null) driver.quit();
+            } catch (RuntimeException ignored) {
+                // Already dead; quitting is only tidying up.
+            }
+            driver = null;
+            cachedScreenSize = null;
+            inWebView = false;
+        }
+        try {
+            startSession();
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("Could not connect to the phone: " + firstLine(e.getMessage())
+                    + ". Unplug it, plug it in again and allow USB debugging. If it still does not connect, "
+                    + "another program on this Mac may be holding its USB connection.", e);
+        }
+    }
+
+    /**
+     * One cheap round trip to the phone itself; throws when the session or the phone is gone.
+     *
+     * It has to reach the phone. Appium answers getContext from memory, so with the phone
+     * disconnected that still succeeded, and every case was reported as "could not get back to
+     * the home screen". This one works from inside a WebView too.
+     */
+    protected boolean responds() {
+        driver.executeScript("mobile: deviceInfo");
+        return true;
+    }
+
+    private static String firstLine(String message) {
+        if (message == null) return "no detail";
+        int nl = message.indexOf('\n');
+        return nl < 0 ? message : message.substring(0, nl);
+    }
+
+    /**
      * Used by LocatorVerificationService to re-check a candidate locator against the
      * live device. Takes the By rather than exposing the raw driver, so the actual
      * findElements call stays inside this class's synchronization along with every

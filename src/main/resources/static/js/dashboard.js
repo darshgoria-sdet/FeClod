@@ -663,7 +663,7 @@ function setOutputPathText(path) {
 
 /** Shows the three exact destinations, so the choice is unambiguous before anything is written. */
 function renderDestinations(destinations) {
-    if (!destinations) { outputDestinations.textContent = ''; return; }
+    if (!destinations || !destinations.locators) { outputDestinations.textContent = ''; return; }
     outputDestinations.textContent =
         'Locators \u2192 ' + destinations.locators + '\n'
         + 'Page \u2192 ' + destinations.page + '\n'
@@ -3742,6 +3742,7 @@ function outcomeWording(status) {
         LEFT_THE_APP: 'stopped — it left the app',
         BUDGET_EXHAUSTED: 'stopped — ran out of actions',
         MODEL_UNAVAILABLE: 'stopped — no usable answer',
+        MODEL_REFUSED: 'stopped — the AI key was refused',
         CANCELLED: 'stopped by you',
     }[status.outcome] || 'stopped';
 }

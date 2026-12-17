@@ -9,6 +9,26 @@ The dashboard is a real remote control for the device, not just an observer: a t
 on the mirrored screen actually taps the phone, so the flow genuinely advances while
 QA records it.
 
+## Getting started
+
+For a Mac. You need your own Bifrost API key, the Jar **staging** app on an Android phone, and,
+to read designs, your own Figma token. You also need a local clone of Jar_Frontend_Automation:
+until its folder is set on the Setup page, nothing else in the tool opens.
+
+1. Get this folder, open Terminal in it, and run `./setup.sh`. It lists what is missing and the
+   command to install each. Run it again until it says Ready.
+2. On the phone, turn on Developer options > USB debugging, connect it by USB, and tap Allow.
+   Open the staging app and log in.
+3. Run `./run.sh`. It starts Appium and the tool. The first start downloads libraries, so it is slower.
+4. Open http://localhost:8787/setup, paste your keys, and press **Save and check**. Then enter
+   the folder of your Jar_Frontend_Automation clone and press **Save folder**.
+5. Open http://localhost:8787/plans and press **New plan**.
+
+Press Ctrl+C in Terminal to stop.
+
+Your keys, plans and results stay on your laptop in `~/.flow-capture-studio`. Never share its
+`secrets.env`. Plans are not shared between people.
+
 ## How it works
 
 1. QA connects a device via Appium and opens the dashboard (`http://localhost:8787`).
@@ -60,21 +80,9 @@ wired into the generation path yet — see "Not yet built" below.
 
 ## Running it
 
-```bash
-./run.sh
-```
-
-This pins `JAVA_HOME` to a JDK 21 install, because Lombok 1.18.34's annotation
-processor does not yet support JDK 26 (field getters/setters silently fail to
-generate under it — if you ever see "cannot find symbol: method getX()" errors
-that look like Lombok didn't run, check which JDK compiled it first).
-
-Requires an Appium server running separately (`appium` on `127.0.0.1:4723` by
-default) with a device connected via `adb devices`.
-
-Configuration lives in `src/main/resources/application.yml` — notably
-`flow-capture.target-repo-path`, which must point at your local clone of
-`Jar_Frontend_Automation`.
+See [Getting started](#getting-started). `run.sh` pins Java 21, because Lombok generates no
+accessors on newer JDKs ("cannot find symbol: method getX()"). Configuration is in
+`src/main/resources/application.yml`; personal settings belong on the Setup page, not there.
 
 ## What's built
 
@@ -172,7 +180,7 @@ Configuration lives in `src/main/resources/application.yml` — notably
 - **Steps can be dragged into a different order** (`RecordedFlow.moveStep`,
   `POST /step/{index}/move`, the grip on each row). Recording can only append, and the order
   you explore a screen in is not always the order the test should run in.
-- **"Verify for real"** (`RealTestRunService`, `POST /verify`, `GET /verify/status`) runs the
+- **"Run the real test"** (`RealTestRunService`, `POST /verify`, `GET /verify/status`) runs the
   generated TestNG class through Maven in the target repo, against the phone. Step replay
   checks the step list; once a flow carries a try/catch or a hand edit that is no longer the
   program that was written, and replay can never see a missing import, a class that forgets
@@ -270,3 +278,12 @@ Configuration lives in `src/main/resources/application.yml` — notably
   of `FlowPersistenceService`, not a new serialization format.
 - **Single-session only** — one flow recording at a time, matches running this
   locally per engineer, not a shared multi-user service.
+
+## Changing the pages
+
+Test plans and Setup are React and TypeScript in `web/`; the Recorder is `templates/dashboard.html`
+with `static/js/dashboard.js`. All three share `static/css/theme.css` (colours, type, buttons) and
+`static/js/shell.js` (side menu, light and dark).
+
+Running the studio needs no Node: the built page is kept in `src/main/resources/static/app`. After a
+change in `web/`, run `npm install` once, then `npm test` and `npm run build`, and commit the result.

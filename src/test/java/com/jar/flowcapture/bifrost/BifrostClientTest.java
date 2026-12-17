@@ -229,4 +229,13 @@ class BifrostClientTest {
                 .getJSONObject("output_config").getString("effort"));
         assertFalse(client.buildRequestBody(null, conversation, 100).has("output_config"));
     }
+
+    @Test
+    void aLongSystemPromptIsMarkedForCaching() {
+        JSONObject body = client.buildRequestBody("x".repeat(5000), List.of(BifrostClient.Message.user("q")), 0);
+
+        JSONObject block = body.getJSONArray("system").getJSONObject(0);
+        assertEquals("ephemeral", block.getJSONObject("cache_control").getString("type"));
+        assertEquals(5000, block.getString("text").length());
+    }
 }

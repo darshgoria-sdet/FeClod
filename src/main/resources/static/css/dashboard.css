@@ -1,695 +1,214 @@
-* { box-sizing: border-box; }
-body {
-    margin: 0; background: #0f1115; color: #e6e6e6;
-    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}
-
+/* The Recorder: phone, steps, code, side by side. Colours and controls come from theme.css. */
 .layout { display: flex; flex-direction: column; height: 100vh; }
+.hint { color: var(--ink-3); font-size: 14px; margin: 0; }
+.link-btn { min-height: 28px; padding: 2px 7px; font-size: 14px; }
 
-header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 16px; border-bottom: 1px solid #262a35; flex-shrink: 0;
-}
-header h1 { font-size: 15px; margin: 0; letter-spacing: -0.01em; }
-.header-link { font-size: 12.5px; font-weight: 400; color: #9fc5e3; text-decoration: none; margin-left: 14px; }
-.header-link:hover { text-decoration: underline; }
-.device-controls { display: flex; align-items: center; gap: 10px; }
-.status { font-size: 12px; color: #9aa0ab; }
-.status.live { color: #9fe3ab; }
+.rec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.rec-head h1 { font-size: 20px; font-weight: 650; margin-right: 10px; }
+.flow-name { display: flex; gap: 8px; flex: 0 1 430px; min-width: 260px; }
+.flow-name select { width: 130px; flex-shrink: 0; }
+.device-controls { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.device-controls button:disabled { display: none; }
+.status { color: var(--ink-2); display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.status::first-letter { text-transform: uppercase; }
+.status::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--line-strong); }
+.status.live { color: var(--pass); } .status.live::before { background: var(--pass-fill); }
 
-button {
-    background: #2b303c; color: #e6e6e6; border: 1px solid #3a4050;
-    border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer;
-    font-family: inherit; transition: background 0.12s ease, border-color 0.12s ease;
+.stale-server, .error-banner, .warning-banner, .resume-banner {
+    display: flex; align-items: center; gap: 10px; flex-shrink: 0; padding: 9px 18px;
+    max-height: 100px; overflow-y: auto; border-bottom: 1px solid var(--line); overflow-wrap: anywhere;
 }
-button:hover:not(:disabled) { background: #3a4050; }
-button:disabled { opacity: 0.35; cursor: not-allowed; }
-button.primary { background: #2f4a68; border-color: #4a6d94; font-weight: 600; }
-button.primary:hover:not(:disabled) { background: #3a5a7e; }
-
-input, select {
-    background: #171a22; color: #e6e6e6; border: 1px solid #3a4050;
-    border-radius: 6px; padding: 7px 10px; font-size: 12.5px; font-family: inherit; width: 100%;
-}
-input:focus, select:focus { outline: none; border-color: #5a6278; }
-input::placeholder { color: #6b7280; }
-
-kbd {
-    background: #1b1f29; border: 1px solid #3a4050; border-radius: 3px;
-    padding: 0 4px; font-size: 10px; font-family: inherit;
-}
-
-.error-banner, .warning-banner, .resume-banner {
-    padding: 9px 16px; font-size: 12px; line-height: 1.5;
-    display: flex; align-items: center; gap: 10px; flex-shrink: 0;
-}
-/* Appium errors can run to a dozen lines of capability dump; without a cap one of them
-   pushes the mirror and the whole workspace off-screen. */
-.error-banner {
-    background: #3a1d1d; color: #e3a9a9; border-bottom: 1px solid #5a3333;
-    max-height: 84px; overflow-y: auto; align-items: flex-start;
-}
-.warning-banner { background: #3a2d1d; color: #e3c89f; border-bottom: 1px solid #5a4833; }
-.resume-banner { background: #1d2a3a; color: #9fc5e3; border-bottom: 1px solid #33485a; }
-.error-banner span, .warning-banner span, .resume-banner span { flex: 1; }
+.error-banner, .stale-server { background: var(--fail-soft); color: var(--fail); }
+.stale-server { display: block; }
+.warning-banner { background: var(--warn-soft); } .resume-banner { background: var(--accent-soft); }
+.warning-banner span, .resume-banner span { flex: 1; }
 
 .main { display: flex; flex: 1; min-height: 0; }
 
-/* ---- Phone mirror: the thing QA aims at, so it gets the window's height ---- */
-.screen-pane {
-    flex: 0 0 clamp(300px, 26vw, 430px);
-    padding: 14px; border-right: 1px solid #262a35;
-    display: flex; flex-direction: column; gap: 10px; min-height: 0;
-}
-/* flex:1 + min-height:0 lets the mirror take all leftover vertical space instead of being
-   squeezed by an aspect-ratio box; the image letterboxes itself inside it. */
-.screen-wrapper {
-    position: relative; flex: 1 1 auto; min-height: 0;
-    background: #000; border-radius: 14px; overflow: hidden;
-    border: 1px solid #262a35;
-}
+/* ---- Phone: the thing QA aims at, so it gets the window's height ---- */
+.screen-pane { flex: 0 0 clamp(290px, 25vw, 420px); padding: 14px 16px; display: flex; flex-direction: column; gap: 9px; min-height: 0; background: var(--sunk); border-right: 1px solid var(--line); }
+.screen-pane > .hint { text-align: center; }
+/* min-height 0 lets the mirror take all the space that is left; the image letterboxes itself. */
+.screen-wrapper { position: relative; flex: 1 1 auto; min-height: 0; background: var(--screen); border-radius: 22px; overflow: hidden; border: 5px solid var(--rail); }
 #screenImg { width: 100%; height: 100%; object-fit: contain; display: block; cursor: crosshair; }
-
-.pick-overlay {
-    position: absolute; inset: 0; display: flex; align-items: flex-start; justify-content: center;
-    padding-top: 14px; pointer-events: none;
-    background: linear-gradient(to bottom, rgba(47,74,104,0.55), rgba(47,74,104,0) 160px);
-    box-shadow: inset 0 0 0 3px #4a6d94;
-}
-.pick-overlay span {
-    background: #2f4a68; color: #e6f0fa; font-size: 11.5px; font-weight: 600;
-    padding: 5px 11px; border-radius: 999px; border: 1px solid #4a6d94;
-}
-
-.hint { font-size: 11px; color: #777f8c; margin: 0; flex-shrink: 0; }
+#screenImg:not([src]) { visibility: hidden; }
+.no-phone { display: none; position: absolute; inset: 0; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 28px; color: #bdb5dc; }
+#screenImg:not([src]) ~ .no-phone { display: flex; }
+.no-phone b { color: #fff; font-size: 18px; font-weight: 600; }
+.pick-overlay { position: absolute; inset: 0; display: flex; align-items: flex-start; justify-content: center; padding-top: 14px; pointer-events: none; box-shadow: inset 0 0 0 4px var(--gold); border-radius: 16px; }
+.pick-overlay span { background: var(--gold); color: #241c42; font-weight: 600; padding: 5px 13px; border-radius: 999px; }
+.highlight-box { position: absolute; border: 2px solid var(--gold); background: rgba(240, 185, 45, .18); pointer-events: none; border-radius: 2px; }
 .screen-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex-shrink: 0; }
 
-/* ---- Middle column ---- */
-.side-pane {
-    flex: 1 1 auto; min-width: 300px; padding: 14px;
-    display: flex; flex-direction: column; gap: 12px; min-height: 0;
-}
-.flow-control { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
-.flow-row { display: flex; gap: 8px; }
-.flow-row > button { flex: 1; }
-.flow-row > #targetAreaSelect { width: 110px; flex-shrink: 0; }
+/* ---- Steps ---- */
+.side-pane { flex: 1 1 36%; min-width: 320px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.flow-control { display: flex; flex-direction: column; gap: 9px; flex-shrink: 0; }
+.flow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.output-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.output-label { color: var(--ink-3); font-size: 14px; flex-shrink: 0; }
+/* Shortened in JS, not by CSS: rtl truncation would move the leading slash. */
+.output-path { min-width: 0; font: 12.5px var(--mono); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checkbox-row { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
 
-.tabs { display: flex; gap: 6px; border-bottom: 1px solid #262a35; flex-shrink: 0; }
-.pane-tab {
-    background: none; border: none; border-bottom: 2px solid transparent;
-    border-radius: 0; padding: 7px 10px; color: #9aa0ab; font-size: 12px;
-}
-.pane-tab:hover:not(:disabled) { background: none; color: #e6e6e6; }
-.pane-tab.active { color: #e6e6e6; border-bottom-color: #4a6d94; font-weight: 600; }
-.count {
-    background: #2b303c; border-radius: 999px; padding: 0 6px;
-    font-size: 10.5px; color: #9aa0ab; margin-left: 4px;
-}
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; }
+.pane-tab, .preview-tab { background: none; border: 0; border-bottom: 3px solid transparent; border-radius: 0; padding: 7px 10px; color: var(--ink-2); white-space: nowrap; }
+.pane-tab:hover:not(:disabled), .preview-tab:hover:not(:disabled) { background: none; color: var(--ink); }
+.pane-tab.active, .preview-tab.active { color: var(--ink); border-bottom-color: var(--accent-text); font-weight: 600; }
+.pane-tab:focus-visible, .preview-tab:focus-visible { outline-offset: -3px; }
+.count { color: var(--ink-3); font-weight: 400; font-size: 14px; }
 
 .pane { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
-.empty-note { font-size: 12px; color: #6b7280; margin: 4px 0; }
-
-#stepsList {
-    margin: 0; padding-left: 0; list-style: none; font-size: 12.5px;
-    display: flex; flex-direction: column; gap: 5px;
-}
-.step-item {
-    display: flex; align-items: center; gap: 9px;
-    background: #171a22; border: 1px solid #22262f; border-radius: 7px; padding: 5px 8px;
-}
-.step-item .step-text { flex: 1; }
-.step-item .step-thumb {
-    width: 26px; height: 52px; object-fit: cover; border-radius: 4px;
-    border: 1px solid #3a4050; flex-shrink: 0;
-}
-.step-index { color: #6b7280; font-size: 11px; min-width: 16px; }
-
-/* Visible only on hover: a delete control on every row is permanent visual noise in a list
-   QA reads constantly, and this is the one control here that destroys work. */
-.step-remove {
-    flex-shrink: 0; padding: 0; width: 20px; height: 20px; line-height: 1;
-    background: none; border: none; color: #6b7280; font-size: 15px;
-    opacity: 0; transition: opacity 0.12s ease, color 0.12s ease;
-}
-.step-item:hover .step-remove { opacity: 1; }
-.step-remove:hover { background: none; color: #ef7a7a; }
-.step-remove:focus-visible { opacity: 1; outline: 1px solid #4a6d94; }
-
-/* ---- Grouped, searchable method catalogue ---- */
-.action-search { flex-shrink: 0; }
-.action-groups { display: flex; flex-direction: column; gap: 14px; }
-.action-group-title {
-    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em;
-    color: #7d8595; margin: 0 0 6px; font-weight: 600;
-}
-.action-row {
-    display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
-    background: #171a22; border: 1px solid #22262f; border-radius: 7px;
-    padding: 7px 10px; margin-bottom: 4px;
-}
-.action-row:hover:not(:disabled) { background: #1f2430; border-color: #3a4050; }
-.action-row .action-name { font-weight: 600; font-size: 12.5px; flex-shrink: 0; }
-.action-row .action-desc {
-    color: #7d8595; font-size: 11px; flex: 1; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap;
-}
-.action-row .badge {
-    font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em;
-    padding: 2px 6px; border-radius: 4px; flex-shrink: 0;
-}
-.badge.args { background: #2f3a4a; color: #a8bdd4; }
-.badge.manual { background: #3a2d1d; color: #e3c89f; }
-/* "auto" reads as a capability, not a warning: the tool supplies the argument for you. */
-.badge.auto { background: #1f3a30; color: #9fd8bc; }
-.pane-foot { margin-top: auto; padding-top: 8px; border-top: 1px solid #262a35; }
-.index-status { color: #7d8595; }
-
-.suggestion-box, .result-box {
-    background: #171a22; border: 1px solid #3a4050; border-radius: 8px;
-    padding: 11px; display: flex; flex-direction: column; gap: 9px; flex-shrink: 0;
-}
-.result-box h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #9aa0ab; margin: 0; }
-.result-box pre { margin: 0; white-space: pre-wrap; font-size: 11.5px; line-height: 1.55; }
-.suggestion-box p { margin: 0; font-size: 12.5px; }
-
-.hidden { display: none !important; }
-
-/* ---- Live preview ---- */
-.preview-pane {
-    flex: 1 1 46%; min-width: 320px; padding: 14px;
-    border-left: 1px solid #262a35; display: flex; flex-direction: column; min-height: 0;
-}
-.preview-tabs { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; flex-shrink: 0; }
-.preview-tab { font-size: 12px; padding: 4px 11px; }
-.preview-tab.active { background: #3a4050; border-color: #5a6278; }
-/* A textarea, not a <pre>: this is the last chance to change what gets written. */
-.preview-code {
-    flex: 1; margin: 0; overflow: auto; background: #11131a;
-    border: 1px solid #262a35; border-radius: 8px; padding: 12px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px; line-height: 1.55;
-    color: #e6e6e6; resize: none; width: 100%;
-    white-space: pre; tab-size: 4;
-}
-.preview-code:focus { outline: none; border-color: #4a6d94; }
-
-.checkbox-row {
-    display: flex; align-items: center; gap: 7px;
-    font-size: 12.5px; color: #c7ccd6; cursor: pointer; user-select: none;
-}
-.checkbox-row input { accent-color: #4a6d94; width: 14px; height: 14px; cursor: pointer; }
-
-.output-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.output-label {
-    font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;
-    color: #7d8595; flex-shrink: 0;
-}
-/* Shortened in JS, not by CSS: `direction: rtl` truncates from the left but also drags the
-   leading "/" to the end, so the path renders with a slash it does not have. */
-.output-path {
-    flex: 1; min-width: 0; font-size: 11.5px; color: #a8aebb;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.output-destinations {
-    margin: 10px 0 0; font-size: 11px; line-height: 1.6; color: #a8aebb;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    white-space: pre-wrap; overflow-wrap: anywhere;
-}
-#outputPathInput {
-    width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
-}
-
-.preview-tools { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.edited-flag {
-    font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em;
-    padding: 2px 6px; border-radius: 4px; background: #3a3320; color: #e0cf9a;
-}
-
-/* ---- Modals ---- */
-.modal {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.65);
-    display: flex; align-items: center; justify-content: center; z-index: 50;
-}
-.modal-content {
-    background: #1b1f29; border: 1px solid #3a4050; border-radius: 10px;
-    padding: 18px; width: 340px; display: flex; flex-direction: column; gap: 11px;
-    max-height: 86vh; overflow-y: auto;
-}
-.modal-content.wide { width: 440px; }
-.modal-title { font-weight: 600; margin: 0; font-size: 14px; }
-.modal-desc { font-size: 12px; color: #9aa0ab; margin: 0; line-height: 1.5; }
-.modal-buttons { display: flex; justify-content: flex-end; gap: 8px; }
-
-.param-field { display: flex; flex-direction: column; gap: 6px; }
-.param-field > label {
-    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: #9aa0ab;
-}
-.element-picker { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.element-picker select { width: 120px; flex-shrink: 0; }
-.element-picker input { flex: 1; min-width: 110px; width: auto; }
-.element-picker button { flex-shrink: 0; }
-.chosen-elements {
-    flex-basis: 100%; font-size: 11px; color: #9fe3ab;
-    background: #141b16; border: 1px solid #23321f; border-radius: 5px; padding: 4px 7px;
-}
-.chosen-elements.empty { color: #6b7280; background: #171a22; border-color: #22262f; }
-
-/* Narrow windows: drop the preview below so the mirror keeps its width. */
-@media (max-width: 1180px) {
-    .main { flex-wrap: wrap; }
-    .preview-pane { flex: 1 1 100%; border-left: none; border-top: 1px solid #262a35; min-height: 260px; }
-}
-
-
-/* ---------------------------------------------------------------------------
-   Replay report
-   Rows are scannable down the status column first — a failure should be findable
-   without reading any text — then by label, with the screen it landed on alongside.
-   --------------------------------------------------------------------------- */
-.replay-box {
-    background: #171a22; border: 1px solid #3a4050; border-radius: 8px;
-    padding: 11px; display: flex; flex-direction: column; gap: 9px;
-    flex-shrink: 0; max-height: 46vh; overflow-y: auto;
-}
-.replay-head { display: flex; align-items: center; justify-content: space-between; }
-.replay-head h2 { font-size: 12px; margin: 0; text-transform: uppercase; letter-spacing: 0.05em; color: #9aa0ab; }
-.link-btn {
-    background: none; border: none; color: #8fb4dd; padding: 0;
-    font-size: 12px; cursor: pointer;
-}
-.link-btn:hover { background: none; text-decoration: underline; }
-
-.replay-summary { margin: 0; font-size: 12.5px; font-weight: 600; }
-.replay-summary.running { color: #d9c27e; }
-.replay-summary.ok { color: #9fe3ab; }
-.replay-summary.bad { color: #ef9a9a; }
-
-.replay-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
-.replay-row {
-    display: flex; align-items: flex-start; gap: 8px;
-    padding: 6px 8px; border-radius: 6px; background: #12151c; border: 1px solid #22262f;
-}
-.replay-row.failed { border-color: #6d3a3a; background: #1e1517; }
-.replay-row.not_reached { opacity: 0.45; }
-.replay-mark { flex-shrink: 0; width: 14px; text-align: center; font-weight: 700; }
-.replay-row.passed .replay-mark { color: #7fc98f; }
-.replay-row.failed .replay-mark { color: #ef7a7a; }
-.replay-row.skipped .replay-mark { color: #8a909c; }
-.replay-row.not_reached .replay-mark { color: #6a7080; }
-
-.replay-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
-.replay-label { font-size: 12.5px; }
-.replay-message { font-size: 11px; color: #a8aebb; overflow-wrap: anywhere; }
-.replay-time { font-size: 10.5px; color: #7d8595; }
-
-.replay-shot {
-    flex-shrink: 0; width: 42px; border-radius: 4px; border: 1px solid #2c313d;
-    align-self: flex-start;
-}
-
-/* --- Inspector --- */
-.screen-wrapper { position: relative; }
-.highlight-box {
-    position: absolute;
-    border: 2px solid #6fb3ff;
-    background: rgba(111, 179, 255, 0.14);
-    pointer-events: none;
-    box-sizing: border-box;
-    border-radius: 2px;
-}
-.inspect-toolbar { display: flex; gap: 6px; align-items: center; }
-.inspect-toolbar .action-search { flex: 1; min-width: 0; margin: 0; }
-.inspect-target {
-    margin: 0; font-size: 11.5px; color: #d9c27e;
-    border: 1px solid #4b422a; background: #1d1a13; border-radius: 4px; padding: 5px 8px;
-}
-.inspect-tree {
-    border: 1px solid #22262f; border-radius: 4px; background: #11141a;
-    /* min-height, not just max-height: the pane is a flex column, so without a floor the
-       tree is the first thing squeezed to nothing when the detail panel opens below it. */
-    min-height: 180px; max-height: 320px; flex: 1 1 auto;
-    overflow: auto; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px;
-}
-.tree-row {
-    display: flex; align-items: center; gap: 4px; padding: 2px 6px;
-    white-space: nowrap; cursor: pointer; color: #c4cad6;
-}
-.tree-row:hover { background: #1a1f28; }
-.tree-row.selected { background: #243348; color: #eaf1ff; }
-.tree-row.dim { opacity: 0.4; }
-.tree-caret { width: 12px; flex-shrink: 0; color: #6b7280; text-align: center; }
-.tree-tag { color: #8fb0d9; }
-.tree-id { color: #9fe3ab; }
-.tree-text { color: #d9c27e; }
-.tree-count { color: #6b7280; }
-.inspect-detail {
-    border: 1px solid #22262f; border-radius: 4px; background: #11141a; padding: 8px;
-    display: flex; flex-direction: column; gap: 8px;
-    /* A Compose node carries ~25 attributes; letting that push the tree and the bench off
-       the pane would cost more than it shows. */
-    max-height: 380px; overflow: auto; flex-shrink: 0;
-}
-.detail-title { margin: 0; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
-.attr-table { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 11.5px; }
-.attr-name { color: #7d8595; font-family: ui-monospace, Menlo, monospace; }
-.attr-value { color: #c4cad6; overflow-wrap: anywhere; font-family: ui-monospace, Menlo, monospace; }
-.cand-list { display: flex; flex-direction: column; gap: 5px; }
-.cand-row {
-    display: flex; align-items: center; gap: 6px; padding: 5px 6px;
-    border: 1px solid #22262f; border-radius: 4px; background: #141821;
-}
-.cand-row.unique { border-color: #2f5c3a; }
-.cand-row.ambiguous { border-color: #6d3a3a; }
-.cand-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.cand-value { font-family: ui-monospace, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
-.cand-meta { font-size: 10.5px; color: #7d8595; }
-.cand-meta.good { color: #7fc98f; }
-.cand-meta.bad { color: #ef9a9a; }
-.cand-actions { display: flex; gap: 4px; flex-shrink: 0; }
-.cand-actions button { font-size: 11px; padding: 3px 7px; }
-.inspect-bench { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-.bench-title { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #9aa0ab; }
-.bench-row { display: flex; gap: 6px; }
-.bench-row select { width: 120px; flex-shrink: 0; }
-.bench-row input { flex: 1; min-width: 0; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
-.bench-result { margin: 0; font-size: 11.5px; color: #a8aebb; overflow-wrap: anywhere; }
-.bench-result.good { color: #7fc98f; }
-.bench-result.bad { color: #ef9a9a; }
-.raw-xml {
-    width: 100%; height: 320px; background: #11141a; color: #c4cad6;
-    border: 1px solid #22262f; border-radius: 4px; padding: 8px;
-    font-family: ui-monospace, Menlo, monospace; font-size: 11px; resize: vertical;
-}
-.step-locator {
-    background: none; border: 1px solid #2a2f3a; color: #8a909c;
-    font-size: 10.5px; padding: 2px 6px; border-radius: 3px; flex-shrink: 0;
-}
-.step-locator:hover { color: #cdd3de; border-color: #3a4151; }
-
-/* A step whose element cannot be told apart from its neighbours — recorded, but not trustworthy. */
-.step-item.step-risky { border-left: 2px solid #6d5a2a; padding-left: 5px; }
-.step-warn { color: #d9c27e; font-size: 12px; flex-shrink: 0; cursor: help; }
-
-/* Inserting a step between two recorded ones. */
-.step-insert {
-    background: none; border: none; color: #4b5260;
-    font-size: 13px; line-height: 1; padding: 0 2px; flex-shrink: 0; cursor: pointer;
-}
-.step-insert:hover { color: #8fb0d9; background: none; }
-.insert-end {
-    align-self: flex-start; background: none; border: 1px dashed #2a2f3a;
-    color: #6b7280; font-size: 11.5px; padding: 3px 9px; border-radius: 4px;
-}
-.insert-end:hover { color: #cdd3de; border-color: #3a4151; background: none; }
-#insertSeconds { width: 90px; }
-
-/* Past flows */
-.library-list { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow: auto; }
-.library-row {
-    display: flex; align-items: center; gap: 8px; padding: 7px 9px;
-    border: 1px solid #22262f; border-radius: 4px; background: #141821;
-}
-.library-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.library-name { font-size: 12.5px; font-weight: 600; }
-.library-meta { font-size: 10.5px; color: #7d8595; overflow-wrap: anywhere; }
-.library-row button { flex-shrink: 0; font-size: 11px; padding: 3px 8px; }
-
-/* Steps wrapped in a try/catch block. */
-.step-item.step-wrapped { border-left: 2px solid #3f5a7a; padding-left: 5px; }
-.step-try {
-    background: none; border: 1px solid #2a2f3a; color: #7f93ad;
-    font-size: 10.5px; padding: 2px 6px; border-radius: 3px; flex-shrink: 0;
-}
-.step-try:hover { color: #cfe0f5; border-color: #3f5a7a; background: none; }
-.try-banner {
-    font-size: 10.5px; color: #7f93ad; padding: 1px 0 2px 24px;
-    display: flex; align-items: center; gap: 6px;
-}
-.try-banner button {
-    background: none; border: none; color: #6b7280; font-size: 10.5px; padding: 0;
-    text-decoration: underline; cursor: pointer;
-}
-.try-banner button:hover { color: #cdd3de; background: none; }
-.replay-row.failed_tolerated { border-color: #5c4a2a; background: #1c1812; }
-.replay-row.failed_tolerated .replay-mark { color: #d9c27e; }
-#tryFrom, #tryTo { width: 64px; }
-
-/* The real test run */
-.verify-box {
-    border: 1px solid #22262f; border-radius: 4px; background: #11141a;
-    padding: 9px; display: flex; flex-direction: column; gap: 7px;
-}
-.verify-output {
-    margin: 0; max-height: 260px; overflow: auto; background: #0c0f14;
-    border: 1px solid #1c2029; border-radius: 3px; padding: 7px;
-    font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; line-height: 1.45;
-    color: #9aa3b2; white-space: pre-wrap; overflow-wrap: anywhere;
-}
-
-/* Backup steps, and dragging steps around. */
-.step-item.step-backup { border-left: 2px solid #5c4a2a; padding-left: 5px; opacity: 0.88; }
-.step-item.dragging { opacity: 0.4; }
-.step-item.drop-above { box-shadow: inset 0 2px 0 0 #6fb3ff; }
-.step-item.drop-below { box-shadow: inset 0 -2px 0 0 #6fb3ff; }
-.step-grip {
-    cursor: grab; color: #4b5260; font-size: 12px; flex-shrink: 0;
-    padding: 0 1px; user-select: none;
-}
-.step-grip:active { cursor: grabbing; }
-.step-item.step-backup .step-text::before { content: "catch · "; color: #d9c27e; }
-#tryCatchFrom, #tryCatchTo { width: 64px; }
-
-/* ---------------------------------------------------------------------------
-   The step list, as a tree
-
-   The structure of a flow is real — which method a step belongs to, which
-   try/catch, which screen — and a flat list made the reader rebuild it from
-   badges. Indentation and a left rule do that work instead.
-   --------------------------------------------------------------------------- */
-
-.steps-toolbar {
-    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    padding-bottom: 8px; border-bottom: 1px solid #222631;
-}
-.steps-toolbar button { padding: 4px 9px; font-size: 12px; }
+.empty-note { color: var(--ink-3); margin: 4px 0; }
+.steps-toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.steps-toolbar button { padding: 4px 10px; min-height: 30px; font-size: 14px; }
+/* Only what can be used now: the selection tools arrive with a selection. */
+.steps-toolbar .on-selection:disabled { display: none; }
 .toolbar-spacer { flex: 1; }
-.sel-count { font-size: 12px; color: #8fb0d9; white-space: nowrap; }
-.steps-hint { font-size: 11.5px; color: #767c88; margin: 0; line-height: 1.7; }
-.steps-hint kbd {
-    background: #1b1f28; border: 1px solid #333a47; border-radius: 4px;
-    padding: 0 4px; font-size: 10.5px; font-family: inherit;
-}
-.grip-sample, .plus-sample { color: #8fb0d9; }
+.sel-count { color: var(--accent-text); font-weight: 600; white-space: nowrap; margin-right: 4px; }
+.steps-hint { color: var(--ink-3); font-size: 14px; } .steps-hint p { line-height: 1.75; margin-top: 4px; }
+.steps-hint summary { cursor: pointer; color: var(--accent-text); }
+.insert-cursor-note { padding: 7px 10px; background: var(--pass-soft); color: var(--pass); border-radius: 6px; margin: 0; }
 
-/* Where the next recorded action will land. Stated as a line of its own because the
-   alternative is recording three steps into the wrong place before noticing. */
-.insert-cursor-note {
-    margin: 0; padding: 6px 9px; font-size: 12px;
-    background: #1d2a1f; border: 1px solid #3d5c42; border-radius: 6px; color: #b9e0bf;
-}
+.steps-tree, #stepsList { display: flex; flex-direction: column; }
+.step-item { display: flex; align-items: center; gap: 9px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; cursor: default; }
+.step-item .step-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.step-thumb { width: 26px; height: 52px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); flex-shrink: 0; }
+.step-index { color: var(--ink-3); font-size: 14px; min-width: 18px; font-variant-numeric: tabular-nums; }
+.step-grip { cursor: grab; color: var(--ink-3); font-size: 13px; flex-shrink: 0; user-select: none; } .step-grip:active { cursor: grabbing; }
+.step-item.step-selected { background: var(--accent-soft); border-color: var(--accent-text); }
+.step-item.step-risky { border-left: 4px solid var(--warn-fill); padding-left: 6px; }
+.step-item.step-wrapped { border-left: 4px solid var(--accent-text); padding-left: 6px; }
+.step-item.step-backup { border-left: 4px solid var(--warn-fill); padding-left: 6px; }
+.step-item.step-backup .step-text::before { content: "backup: "; color: var(--warn); }
+.step-item.step-muted { opacity: .55; } .step-item.step-muted .step-text { text-decoration: line-through; }
+.step-item.dragging { opacity: .4; }
+.step-item.drop-above { box-shadow: inset 0 3px 0 0 var(--accent-text); } .step-item.drop-below { box-shadow: inset 0 -3px 0 0 var(--accent-text); }
+.step-warn { color: var(--warn); flex-shrink: 0; cursor: help; }
+.step-tools { display: flex; gap: 3px; opacity: 0; } .step-item:hover .step-tools, .step-item:focus-within .step-tools, .step-item.step-selected .step-tools { opacity: 1; }
+.step-tool, .step-locator, .step-try { background: none; border: 1px solid var(--line); color: var(--ink-2); border-radius: 5px; padding: 2px 7px; min-height: 25px; font-size: 13px; flex-shrink: 0; }
+.autopilot-draft .step-tool, .autopilot-head .step-tool { font-size: 14px; min-height: 30px; padding: 4px 11px; }
+.step-remove { flex-shrink: 0; padding: 0; width: 25px; min-height: 25px; background: none; border: 0; color: var(--ink-3); font-size: 17px; opacity: 0; }
+.step-item:hover .step-remove, .step-remove:focus-visible, .library-row .step-remove, .locator-row .step-remove, .data-row .step-remove, .step-item.step-selected .step-remove { opacity: 1; }
+.step-remove:hover:not(:disabled) { background: var(--fail-soft); color: var(--fail); }
+.step-note { font-size: 13px; color: var(--pass); background: var(--pass-soft); border-radius: 4px; padding: 1px 6px; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insert-end { align-self: flex-start; background: none; border: 1px dashed var(--line-strong); color: var(--ink-2); font-size: 14px; }
 
-.steps-tree { display: flex; flex-direction: column; }
+.tree-method, .tree-try, .tree-loop { margin: 3px 0; }
+.tree-head { display: flex; align-items: center; gap: 7px; padding: 4px 2px; color: var(--ink-2); font-size: 14px; }
+.tree-twist { background: none; border: 0; padding: 0 5px; min-height: 24px; color: var(--ink-2); }
+.tree-method-name, .tree-try-label, .tree-loop-label, .tree-catch-head { font: 600 13px var(--mono); color: var(--accent-text); }
+.tree-catch-head { color: var(--warn); }
+.tree-count, .tree-badge { font-size: 13px; color: var(--ink-2); background: var(--sunk); border-radius: 4px; padding: 0 6px; }
+.tree-badge.badge-risk { color: var(--warn); background: var(--warn-soft); } .tree-badge.badge-check { color: var(--pass); background: var(--pass-soft); }
+.tree-act { font-size: 13px; min-height: 24px; } .tree-try-note { color: var(--ink-2); }
+/* The left rule makes nesting readable without deep indents: this column is not wide. */
+.tree-body { margin-left: 9px; padding-left: 10px; border-left: 2px solid var(--line); display: flex; flex-direction: column; }
+.tree-catch-body { border-left-color: var(--warn-fill); }
+.tree-screen { display: flex; align-items: center; gap: 8px; margin: 8px 0 3px; padding: 3px 0; border-bottom: 1px solid var(--line); position: relative; }
+.tree-screen-name { font-weight: 600; }
 
-.tree-method, .tree-try { margin: 2px 0; }
-.tree-head {
-    display: flex; align-items: center; gap: 7px;
-    padding: 4px 2px; font-size: 12px; color: #9aa0ab;
-}
-.tree-twist {
-    background: none; border: none; padding: 0 2px; color: #8fb0d9;
-    font-size: 11px; line-height: 1;
-}
-.tree-twist:hover { background: none; color: #bcd6f2; }
-.tree-method-name {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px; color: #c9b6f0; font-weight: 600;
-}
-.tree-count {
-    font-size: 10.5px; color: #767c88; background: #1b1f28;
-    border-radius: 9px; padding: 0 6px;
-}
-.tree-act { font-size: 11px; }
-.tree-try-label {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #8fb0d9; font-weight: 600;
-}
-.tree-try-note { color: #9aa0ab; font-size: 11.5px; }
-.tree-badge {
-    font-size: 10.5px; color: #9aa0ab; border: 1px solid #333a47;
-    border-radius: 9px; padding: 0 6px;
-}
-.tree-badge.badge-risk { color: #e0c27e; border-color: #6d5a2a; }
-.tree-catch-head {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #d9c27e; font-weight: 600; padding-left: 2px;
-}
-
-/* The left rule is what makes nesting readable at a glance without deep indents —
-   the side pane is not wide, so every level has to be cheap. */
-.tree-body {
-    margin-left: 9px; padding-left: 9px; border-left: 1px solid #2a3140;
-    display: flex; flex-direction: column;
-}
-.tree-catch-body { border-left-color: #5c4a2a; }
-
-.tree-screen {
-    display: flex; align-items: center; gap: 8px;
-    margin: 6px 0 2px; padding: 3px 0;
-    border-bottom: 1px solid #262a35; position: relative;
-}
-.tree-screen-name {
-    font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #8d9fb5;
-}
-
-/* ---- Selection ---- */
-.step-item { cursor: default; }
-.step-item.step-selected {
-    background: #1e2a3a; border-radius: 5px;
-    box-shadow: inset 0 0 0 1px #4a6d94;
-}
-.step-item.step-muted { opacity: 0.45; }
-.step-item.step-muted .step-text { text-decoration: line-through; }
-
-.step-tools { display: flex; gap: 3px; opacity: 0; transition: opacity 0.12s ease; }
-.step-item:hover .step-tools, .step-item.step-selected .step-tools { opacity: 1; }
-.step-tool {
-    background: none; border: 1px solid #333a47; color: #9aa0ab;
-    border-radius: 5px; padding: 1px 6px; font-size: 10.5px;
-}
-.step-tool:hover:not(:disabled) { background: #262c38; color: #e6e6e6; }
-.step-note {
-    font-size: 10.5px; color: #9fe3ab; background: #1a2a1d;
-    border-radius: 4px; padding: 0 5px; max-width: 160px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-
-/* ---- The insertion bar: both the drop target and the "record here" control ---- */
-.insert-bar {
-    height: 8px; position: relative; display: flex; align-items: center;
-    opacity: 0; transition: opacity 0.1s ease;
-}
-.steps-tree:hover .insert-bar, .insert-bar.insert-bar-active, .insert-bar.drop-here { opacity: 1; }
-.insert-bar::before {
-    content: ""; position: absolute; left: 0; right: 0; height: 1px; background: #2a3140;
-}
-.insert-bar.drop-here::before { background: #6fb3ff; height: 2px; }
-.insert-bar.insert-bar-active::before { background: #4e8a58; height: 2px; }
-.insert-bar-hit {
-    position: relative; z-index: 1; background: #1b1f28; border: 1px solid #333a47;
-    color: #8fb0d9; border-radius: 9px; padding: 0 6px; font-size: 11px; line-height: 1.4;
-    margin-left: 4px;
-}
-.insert-bar-hit:hover { background: #2a3140; }
+/* The line between steps: both the drop target and the "record here" control. */
+.insert-bar { height: 9px; position: relative; display: flex; align-items: center; opacity: 0; }
+.steps-tree:hover .insert-bar, .insert-bar:focus-within, .insert-bar.insert-bar-active, .insert-bar.drop-here { opacity: 1; }
+.insert-bar::before { content: ""; position: absolute; left: 0; right: 0; height: 1px; background: var(--line); }
+.insert-bar.drop-here::before { background: var(--accent-text); height: 3px; } .insert-bar.insert-bar-active::before { background: var(--pass-fill); height: 3px; }
+.insert-bar-hit { position: relative; z-index: 1; min-height: 0; background: var(--surface); border-color: var(--line-strong); color: var(--accent-text); border-radius: 9px; padding: 0 7px; font-size: 13px; line-height: 1.25; margin-left: 5px; }
 .insert-bar.insert-bar-inline { position: absolute; left: 0; right: 0; bottom: -8px; }
-
-/* A ghost that follows the pointer, because a drag with no feedback is a guess. */
-.drag-ghost {
-    position: fixed; z-index: 100; pointer-events: none;
-    background: #2f4a68; border: 1px solid #4a6d94; border-radius: 5px;
-    padding: 3px 8px; font-size: 12px; max-width: 280px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
+.drag-ghost { position: fixed; z-index: 100; pointer-events: none; background: var(--accent); color: var(--on-accent); border-radius: 6px; padding: 4px 10px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 body.dragging-steps { cursor: grabbing; user-select: none; }
 
-/* ---- The flow's locators, in one place ---- */
-.locator-list { display: flex; flex-direction: column; gap: 6px; }
-.locator-row {
-    border: 1px solid #262a35; border-radius: 6px; padding: 7px 9px;
-    display: flex; flex-direction: column; gap: 5px;
-}
-.locator-row.locator-reused { border-left: 2px solid #3f5a7a; }
-.locator-head { display: flex; align-items: center; gap: 8px; }
-.locator-name {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px; color: #e6e6e6;
-}
-.locator-uses { font-size: 11px; color: #767c88; }
-.locator-value {
-    font-size: 11px; color: #9aa0ab; word-break: break-all;
-    background: #171a22; border-radius: 4px; padding: 3px 6px;
-}
-.locator-tools { display: flex; align-items: center; gap: 6px; }
-.locator-check { font-size: 11px; color: #767c88; }
-.locator-check.check-ok { color: #9fe3ab; }
-.locator-check.check-bad { color: #ef9a9a; }
+/* ---- Replay, real test and results ---- */
+.suggestion-box, .result-box, .replay-box, .verify-box, .autopilot-banner { background: var(--surface); border: 1px solid var(--line-strong); border-radius: 8px; padding: 13px; display: flex; flex-direction: column; gap: 9px; flex-shrink: 0; }
+.replay-box { max-height: 46vh; overflow-y: auto; }
+.result-box h2, .replay-head h2 { font-size: 16px; font-weight: 600; } .suggestion-box p { margin: 0; }
+.result-box pre, .verify-output { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; line-height: 1.5; }
+.verify-output { max-height: 260px; overflow: auto; background: var(--code-bg); border-radius: 5px; padding: 9px; }
+.replay-head { display: flex; align-items: center; gap: 8px; } .replay-head h2 { flex: 1; }
+span.link-btn { cursor: pointer; }
+.replay-summary { margin: 0; font-weight: 600; } .replay-summary.running { color: var(--warn); } .replay-summary.ok { color: var(--pass); } .replay-summary.bad { color: var(--fail); }
+.replay-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.replay-row { display: flex; align-items: flex-start; gap: 9px; padding: 7px 9px; border-radius: 6px; background: var(--sunk); }
+.replay-row.failed { background: var(--fail-soft); } .replay-row.failed_tolerated { background: var(--warn-soft); } .replay-row.not_reached { opacity: .6; }
+.replay-mark { flex-shrink: 0; width: 15px; text-align: center; font-weight: 700; color: var(--ink-3); }
+.replay-row.passed .replay-mark { color: var(--pass); } .replay-row.failed .replay-mark { color: var(--fail); } .replay-row.failed_tolerated .replay-mark { color: var(--warn); }
+.replay-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; } .replay-message, .replay-time { font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
+.replay-shot { flex-shrink: 0; width: 44px; border-radius: 4px; border: 1px solid var(--line); }
 
-/* ---- Output folder ---- */
-.output-pick-row { display: flex; gap: 6px; align-items: center; }
-.output-pick-row input { flex: 1; }
-.output-pick-row button { white-space: nowrap; }
-.output-recent { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
-.output-recent-label { font-size: 11px; color: #767c88; }
+/* ---- Existing methods ---- */
+.action-search { flex-shrink: 0; } .action-groups { display: flex; flex-direction: column; gap: 14px; }
+.action-group-title { margin: 0 0 5px; font-weight: 600; font-size: 15px; }
+.action-row { display: flex; justify-content: flex-start; gap: 10px; width: 100%; text-align: left; border-color: var(--line); margin-bottom: 4px; }
+.action-name { font-weight: 600; flex-shrink: 0; } .action-desc { color: var(--ink-2); font-weight: 400; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-row .badge { font-size: 13px; padding: 1px 7px; border-radius: 4px; flex-shrink: 0; }
+.badge.args { background: var(--accent-soft); color: var(--accent-text); } .badge.manual { background: var(--warn-soft); color: var(--warn); } .badge.auto { background: var(--pass-soft); color: var(--pass); }
+.pane-foot { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); }
 
-/* The edited-file notice. Loud on purpose: the failure it replaces was silent. */
-.preview-stale {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    padding: 6px 10px; font-size: 11.5px;
-    background: #2a2419; border-bottom: 1px solid #6d5a2a; color: #e0c27e;
-}
+/* ---- Locators and inspector ---- */
+.locator-list, .library-list { display: flex; flex-direction: column; gap: 6px; } .library-list { max-height: 360px; overflow: auto; }
+.locator-row, .library-row { border: 1px solid var(--line); border-radius: 7px; padding: 9px 11px; background: var(--surface); }
+.locator-row { display: flex; flex-direction: column; gap: 6px; } .locator-row.locator-reused { border-left: 4px solid var(--accent-text); }
+.library-row { display: flex; align-items: center; gap: 8px; } .library-body { flex: 1; min-width: 0; } .library-name { font-weight: 600; display: block; } .library-meta { font-size: 14px; color: var(--ink-3); overflow-wrap: anywhere; } .library-row button { flex-shrink: 0; }
+.locator-head, .locator-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.locator-name { font: 600 13px var(--mono); } .locator-uses, .locator-check { font-size: 14px; color: var(--ink-3); }
+.locator-value { font: 12.5px var(--mono); color: var(--ink-2); word-break: break-all; background: var(--code-bg); border-radius: 4px; padding: 4px 7px; }
+.locator-check.check-ok, .cand-meta.good, .bench-result.good { color: var(--pass); } .locator-check.check-bad, .cand-meta.bad, .bench-result.bad { color: var(--fail); }
+.inspect-toolbar { display: flex; gap: 6px; align-items: center; } .inspect-toolbar button { flex-shrink: 0; } .inspect-toolbar .action-search { flex: 1; min-width: 0; }
+.inspect-target { margin: 0; background: var(--warn-soft); border-radius: 6px; padding: 7px 10px; }
+/* A floor, because this column is the first thing squeezed when the detail panel opens. */
+.inspect-tree { border: 1px solid var(--line); border-radius: 7px; background: var(--code-bg); min-height: 180px; max-height: 340px; flex: 1 1 auto; overflow: auto; font: 12.5px var(--mono); }
+.tree-row { display: flex; align-items: center; gap: 5px; padding: 3px 7px; white-space: nowrap; cursor: pointer; } .tree-row:hover { background: var(--hover); } .tree-row.selected { background: var(--accent-soft); } .tree-row.dim { opacity: .5; }
+.tree-caret { width: 12px; flex-shrink: 0; color: var(--ink-3); text-align: center; } .tree-tag { color: var(--accent-text); } .tree-id { color: var(--pass); } .tree-text { color: var(--warn); }
+.inspect-detail { border: 1px solid var(--line); border-radius: 7px; background: var(--surface); padding: 11px; display: flex; flex-direction: column; gap: 9px; max-height: 380px; overflow: auto; flex-shrink: 0; }
+.detail-title { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.attr-table { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font: 12.5px var(--mono); } .attr-name { color: var(--ink-3); } .attr-value { overflow-wrap: anywhere; }
+.cand-list { display: flex; flex-direction: column; gap: 5px; } .cand-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; } .cand-row.unique { border-color: var(--pass-fill); } .cand-row.ambiguous { border-color: var(--fail-fill); }
+.cand-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; } .cand-value { font: 12.5px var(--mono); overflow-wrap: anywhere; } .cand-meta { font-size: 14px; color: var(--ink-3); } .cand-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.inspect-bench { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; } .bench-title { margin: 0; font-weight: 600; }
+.bench-row { display: flex; gap: 6px; } .bench-row select { width: 130px; flex-shrink: 0; } .bench-row input { flex: 1; min-width: 0; font: 13px var(--mono); } .bench-result { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.raw-xml { height: 360px; background: var(--code-bg); font: 12.5px var(--mono); }
 
-/* Opened from inside the finish dialog, so it has to sit above it — otherwise the thing
-   somebody asked to look at is the thing they cannot see. */
-#diffModal { z-index: 60; }
-/* Wider than the other dialogs because a line of generated Java is wider than a sentence:
-   at 440px every line would be read through a horizontal scrollbar. */
-#diffModal .modal-content { width: min(1040px, 92vw); max-height: 88vh; }
+/* ---- Code ---- */
+.preview-pane { flex: 1 1 42%; min-width: 320px; border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; background: var(--code-bg); }
+.preview-tabs { display: flex; align-items: center; gap: 2px; padding: 10px 12px 0; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+/* A textarea: this is the last chance to change what gets written. */
+.preview-code { flex: 1; overflow: auto; background: none; border: 0; border-radius: 0; padding: 14px 18px; font: 13px/1.6 var(--mono); resize: none; white-space: pre; tab-size: 4; }
+.preview-code:focus-visible { outline-offset: -3px; }
+.preview-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; } .edited-flag { font-size: 13px; padding: 1px 8px; border-radius: 4px; background: var(--warn-soft); color: var(--warn); }
+.preview-stale { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 14px; background: var(--warn-soft); }
 
 /* ---- Autopilot ---- */
-.autopilot-banner {
-    border: 1px solid #2f3a4d; border-radius: 8px; background: #141a24;
-    padding: 9px 11px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 7px;
-}
-.autopilot-head { display: flex; align-items: center; gap: 9px; }
-.autopilot-state { font-weight: 600; font-size: 12.5px; }
-.autopilot-head .locator-uses { margin-right: auto; }
-.state-running { color: #9fc6f0; }
-.state-done { color: #9fe3ab; }
-.state-stopped { color: #efb0b0; }
-.autopilot-turns {
-    display: flex; flex-direction: column; gap: 3px;
-    max-height: 190px; overflow-y: auto; font-size: 11.5px; line-height: 1.5;
-}
-.autopilot-turn { display: flex; gap: 7px; align-items: baseline; }
-.autopilot-turn .turn-number { color: #5a6273; min-width: 20px; text-align: right; }
-.autopilot-turn .turn-action {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #c9b6f0; min-width: 62px;
-}
-.autopilot-turn .turn-why { color: #9aa0ab; }
-.autopilot-turn .turn-note { color: #e0b887; }
-.autopilot-turn.turn-rejected .turn-action { color: #e08787; }
-.autopilot-settings { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
-.autopilot-settings input[type="number"] { width: 64px; }
-#autopilotSteps {
-    width: 100%; resize: vertical; font-size: 12.5px; line-height: 1.6;
-    font-family: inherit; box-sizing: border-box;
-}
-
-/* ---- Autopilot: drafting cases from a ticket ---- */
-.autopilot-draft { display: flex; align-items: center; gap: 9px; margin: 2px 0 8px; }
-#autopilotTicket {
-    width: 100%; resize: vertical; font-size: 12.5px; line-height: 1.6;
-    font-family: inherit; box-sizing: border-box;
-}
+.autopilot-head { display: flex; align-items: center; gap: 9px; } .autopilot-head .locator-uses { margin-right: auto; } .autopilot-state { font-weight: 600; }
+.state-running { color: var(--accent-text); } .state-done { color: var(--pass); } .state-stopped { color: var(--fail); }
+.autopilot-turns { display: flex; flex-direction: column; gap: 3px; max-height: 190px; overflow-y: auto; font-size: 14px; } .autopilot-cases { display: flex; flex-direction: column; gap: 3px; font-size: 14px; }
+.autopilot-turn, .batch-case { display: flex; gap: 8px; align-items: baseline; } .turn-number { color: var(--ink-3); min-width: 20px; text-align: right; } .turn-action { font: 12.5px var(--mono); color: var(--accent-text); min-width: 66px; }
+.turn-why, .case-why { color: var(--ink-2); } .turn-note { color: var(--warn); } .turn-rejected .turn-action { color: var(--fail); }
+.case-state { min-width: 70px; color: var(--ink-3); } .case-name { font-weight: 600; } .case-running .case-state { color: var(--accent-text); } .case-passed .case-state { color: var(--pass); } .case-failed .case-state { color: var(--fail); }
+.autopilot-settings { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; } .autopilot-settings input[type="number"] { width: 72px; } .autopilot-draft { display: flex; align-items: center; gap: 9px; margin: 2px 0 8px; }
 .autopilot-drafts { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
-.draft-case {
-    border: 1px solid #2f3a4d; border-radius: 7px; background: #141a24;
-    padding: 8px 10px; cursor: pointer;
-}
-.draft-case:hover { border-color: #4d6a9a; background: #172031; }
-.draft-case-name { font-weight: 600; font-size: 12.5px; color: #cfe0f5; }
-.draft-case-covers { font-size: 11px; color: #8a919d; margin-left: 7px; }
-.draft-case ol { margin: 5px 0 0; padding-left: 20px; font-size: 11.5px; color: #9aa0ab; line-height: 1.55; }
-.draft-case-given { font-size: 11px; color: #8a919d; margin-top: 4px; font-style: italic; }
-.draft-case-expect { color: #9fe3ab; font-size: 11px; }
+.draft-case { border: 1px solid var(--line); border-radius: 7px; padding: 9px 12px; cursor: pointer; } .draft-case:hover { border-color: var(--accent-text); background: var(--hover); } .draft-case-name { font-weight: 600; } .draft-case-covers { color: var(--ink-3); font-size: 14px; margin-left: 7px; }
+.draft-case ol { margin: 5px 0 0; padding-left: 20px; color: var(--ink-2); font-size: 14px; } .draft-case-given { color: var(--ink-3); font-size: 14px; margin-top: 4px; } .draft-case-expect { color: var(--pass); }
 
-/* ---- Autopilot: a whole ticket, case by case ---- */
-.autopilot-cases { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
-.batch-case { display: flex; gap: 8px; align-items: baseline; }
-.batch-case .case-state { min-width: 68px; color: #5a6273; }
-.batch-case .case-name { font-weight: 600; color: #cfe0f5; }
-.batch-case .case-why { color: #9aa0ab; }
-.batch-case.case-running .case-state { color: #9fc6f0; }
-.batch-case.case-passed .case-state { color: #9fe3ab; }
-.batch-case.case-failed .case-state { color: #efb0b0; }
+/* ---- Dialogs ---- */
+.modal { position: fixed; inset: 0; background: rgba(20, 17, 31, .55); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.modal-content { background: var(--surface); border-radius: 12px; padding: 22px; width: min(400px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 12px; max-height: 88vh; overflow-y: auto; box-shadow: var(--shadow); }
+.modal-content.wide { width: min(600px, calc(100vw - 32px)); }
+.modal-title { font-weight: 600; font-size: 20px; line-height: 1.3; margin: 0; } .modal-desc { color: var(--ink-2); margin: 0; } .modal-note { color: var(--ink-3); font-size: 14px; margin: 0; }
+.modal-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.param-field { display: flex; flex-direction: column; gap: 5px; } .param-field > label { font-weight: 600; font-size: 14.5px; }
+.element-picker { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; } .element-picker select { width: 140px; flex-shrink: 0; } .element-picker input { flex: 1; min-width: 110px; width: auto; } .element-picker input[type="number"] { flex: 0 0 76px; min-width: 0; }
+.chosen-elements { flex-basis: 100%; color: var(--pass); background: var(--pass-soft); border-radius: 5px; padding: 5px 9px; } .chosen-elements.empty { color: var(--ink-3); background: var(--sunk); }
+#insertSeconds, #loopTimes { width: 100px; } #outputPathInput { font: 13px var(--mono); }
+.output-destinations { margin: 0; font: 12.5px/1.6 var(--mono); color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.output-pick-row { display: flex; gap: 6px; } .output-pick-row input { flex: 1; } .output-recent { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .output-recent-label { color: var(--ink-3); font-size: 14px; }
+.data-grid { display: flex; flex-direction: column; gap: 6px; } .data-row { display: flex; gap: 6px; align-items: center; } .data-row > :not(button) { flex: 1; min-width: 0; } .data-row > button { flex-shrink: 0; } .data-head { font-weight: 600; font-size: 14px; } .data-head > span:last-child { flex: 0 0 25px; }
+/* Opened from inside the finish dialog, so it sits above it. Wide, because Java lines are. */
+#diffModal { z-index: 60; } #diffModal .modal-content { width: min(1040px, 92vw); }
+.diff-file { margin-bottom: 14px; } .diff-file-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 5px; } .diff-lines { margin: 0; overflow-x: auto; background: var(--code-bg); border-radius: 6px; padding: 8px 0; font-size: 12.5px; }
+.diff-line { padding: 1px 12px; white-space: pre; } .diff-added { background: var(--pass-soft); } .diff-removed { background: var(--fail-soft); } .diff-gap { color: var(--ink-3); padding: 0 12px; }
+
+/* Narrow windows: the code goes below, so the phone keeps its size. */
+@media (max-width: 1240px) {
+    .layout { height: auto; min-height: 100vh; } .main { flex-wrap: wrap; } .screen-pane, .side-pane { height: max(560px, calc(100vh - 70px)); }
+    .side-pane { flex: 1 1 0; } .preview-pane { flex: 1 1 100%; border-left: 0; border-top: 1px solid var(--line); min-height: 420px; }
+}
+@media (max-width: 760px) { .screen-pane, .side-pane { flex: 1 1 100%; } .flow-name { flex: 1 1 100%; } .device-controls { margin-left: 0; } }

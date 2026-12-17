@@ -1,5 +1,7 @@
 package com.jar.flowcapture.autonomous;
 
+import com.jar.flowcapture.unleash.FlagSetting;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -23,15 +25,21 @@ import java.util.Locale;
  * @param expected      one entry per step: what that step should leave on screen, or blank
  * @param paymentMock   the staging payment mock to set before the first step, or null. Set
  *                      by the runner itself, and recorded, so the generated test sets it too.
+ * @param flags         Unleash flags the batch sets before the case and puts back afterwards
  */
 public record RunnerTestCase(String name, List<String> preconditions, List<String> steps, List<String> expected,
-                             PaymentMock paymentMock) {
+                             PaymentMock paymentMock, List<FlagSetting> flags) {
 
     /** Arguments to ActionUtils.changePaymentStatus: one of SUCCESS, PENDING, FAILED, FAILURE each. */
     public record PaymentMock(String autoPay, String manualPay) {}
 
     public RunnerTestCase(String name, List<String> preconditions, List<String> steps, List<String> expected) {
         this(name, preconditions, steps, expected, null);
+    }
+
+    public RunnerTestCase(String name, List<String> preconditions, List<String> steps, List<String> expected,
+                          PaymentMock paymentMock) {
+        this(name, preconditions, steps, expected, paymentMock, List.of());
     }
 
     /** Separates a step from its expected result when a case is written as plain lines. */
@@ -46,6 +54,7 @@ public record RunnerTestCase(String name, List<String> preconditions, List<Strin
         if (steps == null || steps.isEmpty()) {
             throw new IllegalArgumentException("A test case needs at least one step");
         }
+        flags = flags == null ? List.of() : List.copyOf(flags);
         preconditions = preconditions == null ? List.of() : preconditions.stream()
                 .filter(p -> p != null && !p.isBlank()).map(String::trim).toList();
         steps = List.copyOf(steps);
@@ -118,6 +127,10 @@ public record RunnerTestCase(String name, List<String> preconditions, List<Strin
             out.append("Payments are mocked for this case (autopay ").append(paymentMock.autoPay())
                     .append(", manual pay ").append(paymentMock.manualPay()).append("), already set. Tapping a pay ")
                     .append("button is expected and safe: it goes straight to the result screen, and no payment app opens.\n");
+        }
+        if (!flags.isEmpty()) {
+            out.append("Feature flags already set for this case (never set them yourself):\n");
+            flags.forEach(f -> out.append("- ").append(f.describe()).append("\n"));
         }
         for (int i = 0; i < steps.size(); i++) {
             out.append(i + 1).append(". ").append(steps.get(i)).append("\n");

@@ -1,0 +1,12 @@
+// The fields test plans need from Jar_Frontend_Automation's HomeScreenLocators, so a plan can run
+// on a laptop without that repo. When the repo is there, its own declarations are used instead.
+// Copied 2026-12-16. If the app's home screen changes, update both.
+package locaters.goldLocators;
+
+    @AndroidFindAll({
+            @AndroidBy(xpath = "//android.view.View[@content-desc='ProfileIcon']"),
+            @AndroidBy(xpath = "//android.view.View[@content-desc='profile Icon']"),
+            @AndroidBy(xpath = "(//android.view.View[contains(@content-desc,'profile')])[1]"),
+            @AndroidBy(xpath = "//android.widget.ImageView[@content-desc='ProfileIcon']")
+    })
+    private WebElement profileIcon;

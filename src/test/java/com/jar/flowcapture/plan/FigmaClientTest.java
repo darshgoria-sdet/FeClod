@@ -117,7 +117,7 @@ class FigmaClientTest {
         var thrown = assertThrows(IllegalStateException.class,
                 () -> client(SECTION, 12, "").read(new FigmaLink("FILE", "6221:140727")));
 
-        assertTrue(thrown.getMessage().contains("FIGMA_TOKEN"));
+        assertTrue(thrown.getMessage().contains("Setup page"));
         assertTrue(requested.isEmpty());
     }
 

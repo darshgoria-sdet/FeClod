@@ -42,4 +42,15 @@ class ExpectedTextTest {
         assertFalse(ExpectedText.similar("Next", "Continue"), "no word in common: a different element");
         assertFalse(ExpectedText.similar("", "Instant Save"));
     }
+
+    @Test
+    void onlyAPlainItIsThereCanBeCheckedWithoutJudgement() {
+        assertTrue(ExpectedText.isOnlyPresence("The \"Pause Daily Savings\" header is visible"));
+        assertTrue(ExpectedText.isOnlyPresence("\"Till Tomorrow\" and \"For 1 Week\" are visible"));
+        assertFalse(ExpectedText.isOnlyPresence("The \"Pause Daily Savings\" button is disabled"));
+        assertFalse(ExpectedText.isOnlyPresence("\"Till Tomorrow\" is shown as selected"));
+        assertFalse(ExpectedText.isOnlyPresence("\"See More\" is not visible"));
+        assertFalse(ExpectedText.isOnlyPresence("A duration such as \"39s\" is visible"));
+        assertFalse(ExpectedText.isOnlyPresence("The overlay is closed"));
+    }
 }

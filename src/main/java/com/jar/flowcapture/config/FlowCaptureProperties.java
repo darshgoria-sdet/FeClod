@@ -46,6 +46,7 @@ public class FlowCaptureProperties {
 
     @NestedConfigurationProperty
     private Figma figma = new Figma();
+    private Unleash unleash = new Unleash();
 
     @Data
     public static class Appium {
@@ -122,6 +123,16 @@ public class FlowCaptureProperties {
         private double imageScale = 0.75;
     }
 
+    /** The staging Unleash, reached with each person's own token. Both are set on the Setup page. */
+    @Data
+    public static class Unleash {
+        /** Scheme and host only, e.g. https://unleash.example.com */
+        private String url;
+        private String token;
+        /** The only environment ever read or changed. Production is refused whatever this says. */
+        private String environment = "development";
+    }
+
     @Data
     public static class Autopilot {
         /**
@@ -144,5 +155,9 @@ public class FlowCaptureProperties {
         private String baseUrl;
         private String apiKey;
         private String model;
+        /** Asked first for simple steps when a run is set to save money; blank turns that off. */
+        private String quickModel;
+        /** What the key may spend a day, in dollars, to warn before a run that may not fit. 0 for no limit. */
+        private double dailyBudget;
     }
 }

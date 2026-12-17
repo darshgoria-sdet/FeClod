@@ -52,11 +52,36 @@ public class LocatorIndexService {
 
     /** "ClassName#fieldName" -> that field's declaration, with every alternative locator on it. */
     private volatile Map<String, DeclaredLocator> byClassField = Map.of();
+
+    /** Same shape as byClassField, for when the repo does not have the field or is not there. */
+    private final Map<String, DeclaredLocator> builtIn;
     private volatile int indexedFiles;
     private volatile int indexedLocators;
 
     public LocatorIndexService(FlowCaptureProperties properties) {
         this.properties = properties;
+        this.builtIn = readBuiltIn();
+    }
+
+    /**
+     * The handful of locators a test plan cannot run without: the home screen's anchor and the
+     * Dev Tools payment mock. They ship with the tool because not every QA has access to the
+     * target repo. Only findDeclared falls back to them; they are never offered for reuse,
+     * since there is no repo class to reuse them from.
+     */
+    private Map<String, DeclaredLocator> readBuiltIn() {
+        Map<String, DeclaredLocator> declared = new HashMap<>();
+        for (String className : List.of("HomeScreenLocators", "DevLocators")) {
+            String resource = "/builtin-locators/" + className + ".txt";
+            try (var in = LocatorIndexService.class.getResourceAsStream(resource)) {
+                if (in == null) throw new IOException("missing from the build");
+                indexSource(className, new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8),
+                        new HashMap<>(), declared);
+            } catch (IOException e) {
+                log.warn("Could not read the built-in locators {}: {}", resource, e.getMessage());
+            }
+        }
+        return Map.copyOf(declared);
     }
 
     public record IndexStats(int files, int locators, int distinctKeys) {}
@@ -75,7 +100,9 @@ public class LocatorIndexService {
      */
     public Optional<DeclaredLocator> findDeclared(String className, String fieldName) {
         if (className == null || fieldName == null) return Optional.empty();
-        return Optional.ofNullable(byClassField.get(className + "#" + fieldName));
+        String key = className + "#" + fieldName;
+        DeclaredLocator fromRepo = byClassField.get(key);
+        return Optional.ofNullable(fromRepo != null ? fromRepo : builtIn.get(key));
     }
 
     public IndexStats stats() {
@@ -90,7 +117,8 @@ public class LocatorIndexService {
     public synchronized void refresh() {
         Path root = locatorsRoot();
         if (root == null || !Files.isDirectory(root)) {
-            log.warn("Locator root not found at {} — reuse suggestions disabled", root);
+            if (root == null) log.info("No FE repo set — reuse suggestions off, built-in locators in use");
+            else log.warn("Locator root not found at {} — reuse suggestions disabled", root);
             byKey = Map.of();
             byClassField = Map.of();
             indexedFiles = 0;
@@ -139,7 +167,24 @@ public class LocatorIndexService {
             return 0;
         }
 
-        String className = file.getFileName().toString().replace(".java", "");
+        return indexSource(file.getFileName().toString().replace(".java", ""), source, index, declared);
+    }
+
+    /**
+     * The string the annotation really holds. Read as written, @text=\"Pay\" keeps its
+     * backslashes, and that is not a valid XPath: the phone rejects it, which looks exactly like
+     * the element not being on screen. Most of the repo's locators are written that way.
+     */
+    private static String fromJavaSource(String literal) {
+        try {
+            return literal.translateEscapes();
+        } catch (IllegalArgumentException e) {
+            return literal;
+        }
+    }
+
+    private int indexSource(String className, String source, Map<String, List<ExistingLocatorRef>> index,
+                            Map<String, DeclaredLocator> declared) {
         Matcher pkg = PACKAGE.matcher(source);
         String packageName = pkg.find() ? pkg.group(1) : "";
 
@@ -156,7 +201,7 @@ public class LocatorIndexService {
         for (Object[] annotation : found) {
             int end = (Integer) annotation[0];
             CandidateLocator.Strategy strategy = (CandidateLocator.Strategy) annotation[1];
-            String value = (String) annotation[2];
+            String value = fromJavaSource((String) annotation[2]);
             count++;
 
             Matcher fieldMatcher = FIELD.matcher(source);

@@ -5,6 +5,7 @@ import com.jar.flowcapture.codegen.TargetArea;
 import com.jar.flowcapture.plan.FigmaClient;
 import com.jar.flowcapture.plan.PrdDocument;
 import com.jar.flowcapture.plan.PrdReader;
+import com.jar.flowcapture.plan.ScreenshotReader;
 import com.jar.flowcapture.plan.TestPlan;
 import com.jar.flowcapture.plan.TestPlanService;
 import lombok.Data;
@@ -20,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -32,18 +34,20 @@ public class TestPlanController {
 
     private final TestPlanService plans;
     private final PrdReader prdReader;
+    private final ScreenshotReader screenshotReader;
     private final FigmaClient figma;
 
-    public TestPlanController(TestPlanService plans, PrdReader prdReader, FigmaClient figma) {
+    public TestPlanController(TestPlanService plans, PrdReader prdReader, ScreenshotReader screenshotReader, FigmaClient figma) {
         this.plans = plans;
         this.prdReader = prdReader;
+        this.screenshotReader = screenshotReader;
         this.figma = figma;
     }
 
     /** What the form needs to know before anything is submitted. */
     @GetMapping("/setup")
     public Map<String, Object> setup() {
-        return Map.of("figmaConfigured", figma.isConfigured());
+        return Map.of("figmaConfigured", figma.isConfigured(), "modelConfigured", plans.canDraft());
     }
 
     @GetMapping
@@ -55,13 +59,18 @@ public class TestPlanController {
                 "statusMessage", p.getStatusMessage() == null ? "" : p.getStatusMessage(),
                 "createdAt", p.getCreatedAt(),
                 "cases", p.getCases().size(),
-                "requirements", p.getRequirements().size())).toList();
+                "requirements", p.getRequirements().size(),
+                "results", p.getCases().stream().collect(java.util.stream.Collectors.groupingBy(
+                        c -> c.getStatus().name(), java.util.stream.Collectors.counting())))).toList();
     }
 
     @PostMapping(consumes = "multipart/form-data")
     public TestPlan create(@RequestParam(value = "prdFile", required = false) MultipartFile prdFile,
                            @RequestParam(value = "prdText", required = false) String prdText,
+                           @RequestParam(value = "techFiles", required = false) List<MultipartFile> techFiles,
+                           @RequestParam(value = "techText", required = false) String techText,
                            @RequestParam(value = "figmaUrl", required = false) String figmaUrl,
+                           @RequestParam(value = "screenshots", required = false) List<MultipartFile> screenshots,
                            @RequestParam(value = "title", required = false) String title,
                            @RequestParam(value = "entryPath", required = false) String entryPath) throws IOException {
         PrdDocument prd;
@@ -77,7 +86,35 @@ public class TestPlanController {
         } else {
             throw new IllegalArgumentException("Upload the PRD as a PDF, or paste its text.");
         }
-        return plans.create(title, entryPath, prd, figmaUrl);
+        List<PrdDocument> techDocs = new ArrayList<>();
+        for (MultipartFile file : given(techFiles)) techDocs.add(readTechDoc(file));
+        if (techText != null && !techText.isBlank()) techDocs.add(prdReader.readText("Pasted tech notes", techText));
+        List<ScreenshotReader.Upload> pictures = new ArrayList<>();
+        for (MultipartFile file : given(screenshots)) {
+            pictures.add(new ScreenshotReader.Upload(nameOf(file, "Screenshot"), file.getBytes()));
+        }
+        return plans.create(title, entryPath, prd, techDocs, figmaUrl, screenshotReader.read(pictures));
+    }
+
+    private PrdDocument readTechDoc(MultipartFile file) throws IOException {
+        String name = nameOf(file, "Tech doc");
+        String lower = name.toLowerCase();
+        if (lower.endsWith(".pdf")) return prdReader.readPdf(name, file.getBytes());
+        if (lower.endsWith(".md") || lower.endsWith(".txt")) {
+            return prdReader.readText(name, new String(file.getBytes(), java.nio.charset.StandardCharsets.UTF_8));
+        }
+        throw new IllegalArgumentException(name + ": upload technical documentation as PDF, .md or .txt. From Confluence: "
+                + "••• > Export > PDF; from Google Docs: File > Download > PDF.");
+    }
+
+    /** A file box left empty still arrives, as one empty file. */
+    private static List<MultipartFile> given(List<MultipartFile> files) {
+        return files == null ? List.of() : files.stream().filter(f -> !f.isEmpty()).toList();
+    }
+
+    private static String nameOf(MultipartFile file, String otherwise) {
+        String name = file.getOriginalFilename();
+        return name == null || name.isBlank() ? otherwise : name;
     }
 
     @GetMapping("/{id}")
@@ -103,6 +140,53 @@ public class TestPlanController {
         return plans.setResult(id, caseId, request.getStatus(), request.getNote());
     }
 
+    /** {"instruction": "The Buy Gold button is now called Save Instantly", "caseIds": [] = all} */
+    @PostMapping("/{id}/revise")
+    public TestPlan revise(@PathVariable String id, @RequestBody ReviseRequest request) {
+        return plans.revise(id, request.getInstruction(), request.getCaseIds());
+    }
+
+    /** {"caseIds": [] = every proposed change} */
+    @PostMapping("/{id}/revise/apply")
+    public TestPlan applyRevision(@PathVariable String id, @RequestBody(required = false) ReviseRequest request) {
+        return plans.applyRevision(id, request == null ? null : request.getCaseIds());
+    }
+
+    @DeleteMapping("/{id}/revise")
+    public TestPlan discardRevision(@PathVariable String id) {
+        return plans.discardRevision(id);
+    }
+
+    /** {"caseIds": ["C1"], "flags": [{"name": "...", "enabled": true, "variant": null, "payload": null}]} */
+    @PostMapping("/{id}/flags")
+    public TestPlan setFlags(@PathVariable String id, @RequestBody FlagsRequest request) {
+        return plans.setFlags(id, request.getCaseIds(), request.getFlags());
+    }
+
+    /** The experiments this plan's cases may touch: [{"name", "purpose", "context", "changeable": ["path"]}] */
+    @PutMapping("/{id}/experiments")
+    public TestPlan setExperiments(@PathVariable String id, @RequestBody List<TestPlan.Experiment> experiments) {
+        return plans.setExperiments(id, experiments);
+    }
+
+    /** Proposes flags for the automated cases; applied like any other proposed change. */
+    @PostMapping("/{id}/flags/suggest")
+    public TestPlan suggestFlags(@PathVariable String id) {
+        return plans.suggestFlags(id);
+    }
+
+    @Data
+    public static class FlagsRequest {
+        private List<String> caseIds;
+        private List<com.jar.flowcapture.unleash.FlagSetting> flags;
+    }
+
+    @Data
+    public static class ReviseRequest {
+        private String instruction;
+        private List<String> caseIds;
+    }
+
     @Data
     public static class ResultRequest {
         private TestPlan.CaseStatus status;
@@ -122,6 +206,7 @@ public class TestPlanController {
         AutonomousRunner.Settings settings = new AutonomousRunner.Settings();
         if (r.getStepBudget() != null && r.getStepBudget() > 0) settings.setStepBudget(r.getStepBudget());
         settings.setStopOnLowConfidence(Boolean.TRUE.equals(r.getStopOnLowConfidence()));
+        settings.setCheaperFirst(Boolean.TRUE.equals(r.getCheaperFirst()));
         List<String> started = plans.automate(id, r.getCaseIds(), r.getTargetArea(), settings);
         return Map.of("started", true, "caseIds", started);
     }
@@ -132,5 +217,6 @@ public class TestPlanController {
         private TargetArea targetArea;
         private Integer stepBudget;
         private Boolean stopOnLowConfidence;
+        private Boolean cheaperFirst;
     }
 }

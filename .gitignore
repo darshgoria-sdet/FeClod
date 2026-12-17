@@ -4,3 +4,5 @@ target/
 *.iml
 .DS_Store
 .flow-capture/
+*.env
+node_modules/

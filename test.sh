@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# Runs the unit tests. Pinned to JDK 21 for the same reason as run.sh: Lombok's
-# annotation processor does not support JDK 26 (verified: 1.18.34 and 1.18.46 both
-# silently generate no accessors there, so compilation fails with "cannot find
-# symbol: getX()" across every @Data class). Without this pin, `mvn test` picks up
-# whatever JAVA_HOME happens to be set and can fail for reasons unrelated to the code.
+# Runs the unit tests on Java 21 (see toolchain.sh for why it has to be 21).
 set -euo pipefail
-
-export JAVA_HOME="/Users/apple/Library/Java/JavaVirtualMachines/temurin-21.0.11/Contents/Home"
 cd "$(dirname "$0")"
-
-exec mvn test "$@"
+. ./toolchain.sh
+if [ -z "$JAVA_HOME" ] || [ -z "$MVN" ]; then
+    echo "Java 21 or Maven is missing. Run ./setup.sh to see what to install." >&2
+    exit 1
+fi
+exec "$MVN" test "$@"

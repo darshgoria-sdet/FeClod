@@ -160,4 +160,11 @@ class FileWriterServiceTest {
         assertTrue(renamed.contains("// FooPage is referenced in this comment"));
         assertTrue(renamed.contains("new FooPageLocators(null)"));
     }
+
+    @Test
+    void withNoRepoSetNothingIsWrittenAndTheMessageSaysWhereToSetIt() {
+        FileWriterService none = new FileWriterService(new FlowCaptureProperties());
+        var thrown = assertThrows(IllegalStateException.class, () -> none.targetFileFor("src/main/Java", "X"));
+        assertTrue(thrown.getMessage().contains("Setup page"), thrown.getMessage());
+    }
 }

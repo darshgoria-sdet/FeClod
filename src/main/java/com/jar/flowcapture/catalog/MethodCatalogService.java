@@ -234,7 +234,8 @@ public class MethodCatalogService {
      * <ul>
      *   <li>Manual-on-device methods (PhonePe payment, goToHome, changePaymentStatus) — this
      *       tool cannot perform them, so a model calling one would record a step that never ran.</li>
-     *   <li>OPEN_APP / CLOSE_APP — closing the app is leaving it, which ends a run.</li>
+     *   <li>OPEN_APP — leaving the app ends a run, so CLOSE_APP is offered as a restart: the
+     *       runner records the close, the open and the wait together.</li>
      *   <li>SCROLL_DOWN / SCROLL_UP / NAVIGATE_BACK — the runner's own SCROLL and BACK already
      *       record exactly these.</li>
      *   <li>WAIT_FOR_SECONDS / IMPLICIT_WAIT — the runner waits for the screen itself, and a
@@ -269,6 +270,7 @@ public class MethodCatalogService {
             ReusableMethod.Kind.NAVIGATE_BACK_UNTIL_VISIBLE,
             ReusableMethod.Kind.RETURN_TO_HOME,
             ReusableMethod.Kind.CLOSE_KEYBOARD,
+            ReusableMethod.Kind.CLOSE_APP,
             ReusableMethod.Kind.WAIT_FOR_VISIBILITY,
             ReusableMethod.Kind.SCROLL_TILL_END_OF_SECTION,
             ReusableMethod.Kind.HOLD_AND_DRAG,
@@ -286,6 +288,8 @@ public class MethodCatalogService {
             ReusableMethod.Kind.RETURN_TO_HOME,
             ReusableMethod.Kind.WAIT_FOR_VISIBILITY,
             ReusableMethod.Kind.CLOSE_KEYBOARD,
+            // A restart from home ends on home.
+            ReusableMethod.Kind.CLOSE_APP,
             // Switching context changes what the driver reads, not what the screen shows.
             ReusableMethod.Kind.SWITCH_TO_WEBVIEW,
             ReusableMethod.Kind.SWITCH_TO_NATIVE);
